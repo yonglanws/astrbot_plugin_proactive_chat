@@ -523,9 +523,10 @@ class EventHandlers:
             )
 
         if keep_paused:
-            # 统一走 StorageService 的串行合并写：这里只登记脏数据并由
-            # 版本号决定最终落盘内容，避免锁外立即保存的旧快照覆盖
-            # 随后在锁内更新的新状态。
+            # 统一走 StorageService 的串行合并写：仅标脏当前会话，避免全量序列化。
+            mark_dirty = getattr(self.plugin.storage_service, "mark_dirty", None)
+            if callable(mark_dirty):
+                mark_dirty(normalized_session_id)
             await self.plugin.storage_service.save_data()
             logger.info(
                 f"[主动消息] {self.plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "

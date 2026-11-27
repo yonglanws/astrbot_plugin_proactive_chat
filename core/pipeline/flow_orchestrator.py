@@ -495,6 +495,9 @@ class FlowOrchestrator:
                     plugin.scheduler_service.clear_session_schedule_state(
                         normalized_session_id
                     )
+                    mark_dirty = getattr(plugin.storage_service, "mark_dirty", None)
+                    if callable(mark_dirty):
+                        mark_dirty(normalized_session_id)
                     await plugin.storage_service.save_data()
                     logger.info(
                         f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id)} 已处于未回复暂停中，本次发送后不再安排下一次主动消息喵。"
@@ -548,6 +551,9 @@ class FlowOrchestrator:
                         normalized_session_id, scheduled_job_payload["run_date"]
                     )
 
+                    mark_dirty = getattr(plugin.storage_service, "mark_dirty", None)
+                    if callable(mark_dirty):
+                        mark_dirty(normalized_session_id)
                     await plugin.storage_service.save_data()
 
         if skipped_by_user_reply:

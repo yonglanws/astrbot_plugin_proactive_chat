@@ -17,7 +17,6 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core.adapters.event_handlers import EventHandlers
 from .core.console.page_api import PageApiRoutes
-from .core.console.runtime_server import WebConsoleServer
 from .core.domain.domain_enums import TriggerSource
 from .core.pipeline.flow_orchestrator import FlowOrchestrator
 from .core.remote.notification_center import NotificationCenter
@@ -108,11 +107,17 @@ class ProactiveChatPlugin(star.Star):
         self.notification_center = NotificationCenter(self)
         # AstrBot 原生插件页面（views/）后端；旧版 AstrBot 会自动跳过。
         self.page_api = PageApiRoutes(self)
-        try:
-            self.web_admin_server = WebConsoleServer(self)
-        except Exception as e:
-            self.web_admin_server = None
-            logger.error(f"[主动消息] Web 管理端组件创建失败喵，已自动禁用: {e}")
+        # 独立 FastAPI/uvicorn Web 管理端按需延迟导入与创建：
+        # web_admin.enabled 为 False 时绝不导入 fastapi/uvicorn，节省 ~25-35 MiB RSS。
+        self.web_admin_server = None
+        if bool((self.config.get("web_admin") or {}).get("enabled", False)):
+            try:
+                from .core.console.runtime_server import WebConsoleServer
+
+                self.web_admin_server = WebConsoleServer(self)
+            except Exception as e:
+                self.web_admin_server = None
+                logger.error(f"[主动消息] Web 管理端组件创建失败喵，已自动禁用: {e}")
 
         # 遥测管理器在插件实例创建阶段即初始化。
         self.telemetry = TelemetryManager(

@@ -10,12 +10,9 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
-import aiofiles
-import aiofiles.os as aio_os
+import aiohttp
 
 from astrbot.api import logger
 
@@ -28,6 +25,8 @@ class NotificationCenter:
     # 远端通知服务的基地址与应用标识。
     NOTIFICATION_BASE_URL = "https://plugincenter.aloys23.link"
     NOTIFICATION_APP_SLUG = "f1b3592e-be98-4398-a3be-596e4a1ea90f"
+    # 首次远端同步延迟（秒）：避免启动风暴与热重载期间立刻发起外部 DNS/HTTPS 请求。
+    INITIAL_SYNC_DELAY_SECONDS = 5.0
 
     def __init__(self, plugin: Any):
         self.plugin = plugin
@@ -90,9 +89,7 @@ class NotificationCenter:
             await self._load_cache_locked()
 
     async def _load_cache_locked(self) -> None:
-        try:
-            await aio_os.stat(self.cache_file)
-        except FileNotFoundError:
+        if not self.cache_file.exists():
             self._cache = {
                 "last_sync_at": None,
                 "items": [],
@@ -101,9 +98,8 @@ class NotificationCenter:
             return
 
         try:
-            async with aiofiles.open(self.cache_file, encoding="utf-8") as f:
-                content = await f.read()
-            payload = await asyncio.to_thread(json.loads, content)
+            content = self.cache_file.read_text(encoding="utf-8")
+            payload = json.loads(content)
             if not isinstance(payload, dict):
                 raise ValueError("通知缓存文件格式无效")
             self._cache = {
@@ -130,12 +126,9 @@ class NotificationCenter:
 
     async def _save_cache_locked(self) -> None:
         try:
-            await aio_os.makedirs(self.data_dir, exist_ok=True)
-            async with aiofiles.open(self.cache_file, "w", encoding="utf-8") as f:
-                content = await asyncio.to_thread(
-                    json.dumps, self._cache, indent=4, ensure_ascii=False
-                )
-                await f.write(content)
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            content = json.dumps(self._cache, indent=2, ensure_ascii=False)
+            self.cache_file.write_text(content, encoding="utf-8")
         except Exception as e:
             logger.warning(f"[主动消息] 保存通知缓存失败喵: {e}")
 
@@ -200,43 +193,38 @@ class NotificationCenter:
         )
 
     async def _fetch_remote_items(self) -> list[dict[str, Any]]:
-        """拉取远端通知并过滤出有效且启用中的条目。"""
+        """拉取远端通知并过滤出有效且启用中的条目（纯异步 HTTP，取消时不滞留线程池线程）。"""
         url = await self._build_remote_url()
         if not url:
             return []
 
-        def _request() -> list[dict[str, Any]]:
-            # 同步阻塞请求在独立线程中执行，避免阻塞事件循环。
-            request = Request(
-                url,
-                method="GET",
-                headers={
-                    "Accept": "application/json, text/plain, */*",
-                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                    "Cache-Control": "no-cache",
-                    "Pragma": "no-cache",
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/133.0.0.0 Safari/537.36"
-                    ),
-                },
-            )
-            with urlopen(request, timeout=10) as response:
-                body = response.read().decode("utf-8")
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/133.0.0.0 Safari/537.36"
+            ),
+        }
+
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers) as response:
+                    if response.status >= 400:
+                        raise RuntimeError(f"通知接口请求失败，HTTP {response.status}")
+                    body = await response.text(encoding="utf-8")
             payload = json.loads(body)
             if not isinstance(payload, list):
                 raise ValueError("通知接口返回体不是数组")
-            return payload
-
-        try:
-            raw_items = await asyncio.to_thread(_request)
-        except HTTPError as e:
-            raise RuntimeError(f"通知接口请求失败，HTTP {e.code}") from e
-        except URLError as e:
-            raise RuntimeError(f"通知接口连接失败: {e.reason}") from e
-        except TimeoutError as e:
+            raw_items = payload
+        except asyncio.TimeoutError as e:
             raise RuntimeError("通知接口请求超时") from e
+        except aiohttp.ClientError as e:
+            raise RuntimeError(f"通知接口连接失败: {e}") from e
 
         # 逐条规范化并丢弃无效/已停用条目。
         normalized_items = []
@@ -366,9 +354,11 @@ class NotificationCenter:
                     )
 
         async def _poll_loop() -> None:
-            # 首次远端同步放到后台任务里执行：通知服务不可达时最多阻塞
-            # 一个 HTTP 超时，但不再拖慢插件 initialize()。
+            # 首次远端同步放到后台任务里错峰执行：不拖慢 initialize()，
+            # 且热重载/快速卸载时可在延迟窗口内直接取消，不产生阻塞 DNS 线程。
             try:
+                if self.INITIAL_SYNC_DELAY_SECONDS > 0:
+                    await asyncio.sleep(self.INITIAL_SYNC_DELAY_SECONDS)
                 await _refresh_and_broadcast()
             except asyncio.CancelledError:
                 return
@@ -394,7 +384,7 @@ class NotificationCenter:
             self._poll_task.cancel()
             try:
                 await self._poll_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
             self._poll_task = None
         await self.save_cache()

@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
+import sys
 import time
 import traceback
 import zoneinfo
@@ -18,12 +21,25 @@ from astrbot.api import logger
 from ..adapters.astrbot_platform import iter_active_platform_instances
 
 
+def _try_malloc_trim() -> None:
+    """Best-effort glibc malloc_trim(0) on Linux to return freed heap arenas."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
+
+
 class LifecycleService:
     """插件初始化与终止清理服务。"""
 
     # 平台适配器就绪的最长等待时间与轮询间隔（秒）。
     STARTUP_PLATFORM_WAIT_TIMEOUT = 60.0
     STARTUP_PLATFORM_POLL_INTERVAL = 1.0
+    ATTACHMENT_CLEANUP_INITIAL_DELAY = 60.0
+    ATTACHMENT_CLEANUP_INTERVAL = 6 * 3600.0
 
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
@@ -139,6 +155,13 @@ class LifecycleService:
                 )
 
         try:
+            web_admin_enabled = bool(
+                (plugin.config.get("web_admin") or {}).get("enabled", False)
+            )
+            if web_admin_enabled and not getattr(plugin, "web_admin_server", None):
+                from ..console.runtime_server import WebConsoleServer
+
+                plugin.web_admin_server = WebConsoleServer(plugin)
             if plugin.web_admin_server:
                 await plugin.web_admin_server.start()
         except Exception as e:
@@ -152,6 +175,11 @@ class LifecycleService:
                         )
                     )
                 )
+
+        # 延迟并周期性执行 attachments/ 保留清理（不阻塞启动期）
+        plugin._attachment_cleanup_task = asyncio.create_task(
+            self._attachment_cleanup_loop()
+        )
 
         # 提前探测外部长期记忆插件，便于管理端状态页展示是否已连接。
         memory_bridge = getattr(plugin, "memory_bridge", None)
@@ -326,11 +354,28 @@ class LifecycleService:
                 f"[主动消息] 延迟恢复定时任务失败喵:\n{traceback.format_exc()}"
             )
 
+    async def _attachment_cleanup_loop(self) -> None:
+        """延迟启动并周期性清理 data_dir/attachments/ 过期或超额文件。"""
+        plugin = self.plugin
+        try:
+            await asyncio.sleep(self.ATTACHMENT_CLEANUP_INITIAL_DELAY)
+            while not getattr(plugin, "_terminating", False):
+                storage = getattr(plugin, "storage_service", None)
+                cleanup = getattr(storage, "cleanup_attachments", None)
+                if callable(cleanup):
+                    try:
+                        await cleanup()
+                    except Exception as exc:
+                        logger.warning(f"[主动消息] 附件保留清理异常喵: {exc}")
+                await asyncio.sleep(self.ATTACHMENT_CLEANUP_INTERVAL)
+        except asyncio.CancelledError:
+            raise
+
     async def terminate(self) -> None:
         """插件被卸载或停用时调用的清理函数。
 
-        顺序：置终止标记 -> 取消启动任务 -> 关闭调度器 -> 取消各类计时器 ->
-        上报遥测与保存数据 -> 卸载异常处理器 -> 停止 Web 端与通知中心。
+        顺序：置终止标记 -> 取消启动与清理任务 -> 关闭调度器 -> 取消各类计时器 ->
+        上报遥测与保存数据 -> 卸载异常处理器 -> 停止 Web 端与通知中心 -> 清空内存状态。
         """
         plugin = self.plugin
         logger.info("[主动消息] 收到插件终止指令，开始清理资源喵。")
@@ -351,6 +396,11 @@ class LifecycleService:
         plugin._startup_task = None
         if startup_task and not startup_task.done():
             startup_task.cancel()
+
+        attach_task = getattr(plugin, "_attachment_cleanup_task", None)
+        plugin._attachment_cleanup_task = None
+        if attach_task and not attach_task.done():
+            attach_task.cancel()
 
         # 关闭 APScheduler 并清理其注册的任务。
         if getattr(plugin, "scheduler", None) and plugin.scheduler.running:
@@ -380,6 +430,16 @@ class LifecycleService:
                     await startup_task
                 except asyncio.CancelledError:
                     pass
+
+            if attach_task:
+                try:
+                    await attach_task
+                except asyncio.CancelledError:
+                    pass
+
+            cancel_page_tasks = getattr(page_api, "cancel_fallback_tasks", None)
+            if callable(cancel_page_tasks):
+                await cancel_page_tasks()
 
             if plugin._heartbeat_task:
                 plugin._heartbeat_task.cancel()
@@ -446,5 +506,23 @@ class LifecycleService:
                     await plugin.telemetry.close()
                 except Exception as e:
                     logger.debug(f"[主动消息] 遥测会话关闭失败喵: {e}")
+
+            # 释放内存中的会话大字典与辅助状态，便于 GC 与 Linux malloc_trim 回收 RSS。
+            storage = getattr(plugin, "storage_service", None)
+            clear_storage = getattr(storage, "clear_cache", None)
+            if callable(clear_storage):
+                clear_storage()
+            for attr in (
+                "session_data",
+                "last_message_times",
+                "first_message_logged",
+                "manual_trigger_sessions",
+                "active_trigger_sessions",
+            ):
+                container = getattr(plugin, attr, None)
+                if hasattr(container, "clear"):
+                    container.clear()
+            gc.collect()
+            _try_malloc_trim()
 
             logger.info("[主动消息] 主动消息插件已终止喵。")

@@ -178,6 +178,15 @@ class PageApiRoutes:
         self.registered = False
         logger.info("[主动消息] 已移除 AstrBot 插件页面 API 路由喵。")
 
+    async def cancel_fallback_tasks(self) -> None:
+        """取消并等待所有兜底后台任务，避免卸载后残留任务引用旧插件实例。"""
+        pending = [task for task in list(self._fallback_tasks) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._fallback_tasks.clear()
+
     def status_snapshot(self) -> dict[str, Any]:
         """供管理端展示页面 API 是否可用。"""
         return {

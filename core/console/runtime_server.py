@@ -14,31 +14,57 @@ from typing import Any
 from astrbot.api import logger
 
 from ...utils.version_utils import get_plugin_version
-from .api_routes import ApiRoutes
 from .realtime_channel import RealtimeChannel
 from .state_builder import StateBuilder
 from .token_auth import TokenAuth
 
-# 注意：这些名称必须位于模块全局命名空间。
-# 由于启用了 from __future__ import annotations，FastAPI 会以模块全局命名空间
-# 解析处理函数的类型注解；若把 WebSocket / Request 等放在函数内部 import，
-# 注解将无法解析，导致 /ws 被误当作普通 query 参数校验并返回 1008 拒绝。
-try:
-    import uvicorn
-    from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-    from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import JSONResponse
-    from fastapi.staticfiles import StaticFiles
+# 延迟加载 FastAPI / uvicorn：只有在真正启用独立 Web 管理端时才导入，
+# 避免仅用插件页面（views/）时平白占用 ~25-35 MiB RSS。
+# 加载后写入模块全局命名空间，以满足 FastAPI 解析 from __future__ annotations 的要求。
+uvicorn: Any = None
+FastAPI: Any = None
+Request: Any = None
+WebSocket: Any = None
+WebSocketDisconnect: Any = Exception
+CORSMiddleware: Any = None
+JSONResponse: Any = None
+StaticFiles: Any = None
+FASTAPI_AVAILABLE: bool | None = None
 
-    FASTAPI_AVAILABLE = True
-except ImportError:
-    FASTAPI_AVAILABLE = False
-    Request = None  # type: ignore[assignment,misc]
-    WebSocket = None  # type: ignore[assignment,misc]
-    WebSocketDisconnect = Exception  # type: ignore[assignment,misc]
-    logger.warning(
-        "[主动消息] FastAPI 未安装喵，Web 管理端不可用喵。请安装: pip install fastapi uvicorn"
-    )
+
+def _ensure_fastapi_loaded() -> bool:
+    """按需导入 FastAPI 与 uvicorn，并绑定到模块全局命名空间。"""
+    global uvicorn, FastAPI, Request, WebSocket, WebSocketDisconnect
+    global CORSMiddleware, JSONResponse, StaticFiles, FASTAPI_AVAILABLE
+    if FASTAPI_AVAILABLE is not None:
+        return FASTAPI_AVAILABLE
+    try:
+        import uvicorn as _uvicorn
+        from fastapi import (
+            FastAPI as _FastAPI,
+            Request as _Request,
+            WebSocket as _WebSocket,
+            WebSocketDisconnect as _WebSocketDisconnect,
+        )
+        from fastapi.middleware.cors import CORSMiddleware as _CORSMiddleware
+        from fastapi.responses import JSONResponse as _JSONResponse
+        from fastapi.staticfiles import StaticFiles as _StaticFiles
+
+        uvicorn = _uvicorn
+        FastAPI = _FastAPI
+        Request = _Request
+        WebSocket = _WebSocket
+        WebSocketDisconnect = _WebSocketDisconnect
+        CORSMiddleware = _CORSMiddleware
+        JSONResponse = _JSONResponse
+        StaticFiles = _StaticFiles
+        FASTAPI_AVAILABLE = True
+    except ImportError:
+        FASTAPI_AVAILABLE = False
+        logger.warning(
+            "[主动消息] FastAPI 未安装喵，Web 管理端不可用喵。请安装: pip install fastapi uvicorn"
+        )
+    return FASTAPI_AVAILABLE
 
 
 _PORT_FALLBACK_MAX_ATTEMPTS = 20
@@ -71,9 +97,10 @@ class WebConsoleServer:
     def __init__(self, plugin: Any):
         self.plugin = plugin
         self.config = plugin.config
-        self.app: FastAPI | None = None
+        self.app: Any = None
         self.server = None
         self.server_task: asyncio.Task | None = None
+        self._api_routes: Any = None
         # 实时推送通道与鉴权组件。
         self.realtime = RealtimeChannel(plugin)
         # 令牌鉴权：以回调动态读取当前密码配置，改密码后无需重启即生效。
@@ -86,22 +113,30 @@ class WebConsoleServer:
             get_plugin_version(default="未知版本"),
             connection_counter=lambda: self.realtime.connection_count,
         )
-        # 记录 Web 端可用性及初始化失败原因。
+        # 记录 Web 端可用性及初始化失败原因（延迟到启用且启动时才加载 FastAPI）。
         self._web_admin_available = False
         self._web_admin_init_error: str | None = None
 
-        if FASTAPI_AVAILABLE:
-            try:
-                self._setup_app()
-                self._web_admin_available = self.app is not None
-            except Exception as e:
-                self.app = None
-                self._web_admin_available = False
-                self._web_admin_init_error = str(e)
-                logger.error(
-                    "[主动消息] Web 管理端初始化失败喵，已自动禁用，不影响插件主体功能。"
-                    f" 可能是 FastAPI / Pydantic 依赖版本不兼容: {e}"
-                )
+        if bool((self.config.get("web_admin") or {}).get("enabled", False)):
+            self._ensure_app_ready()
+
+    def _ensure_app_ready(self) -> bool:
+        if self._web_admin_available and self.app is not None:
+            return True
+        if not _ensure_fastapi_loaded():
+            return False
+        try:
+            self._setup_app()
+            self._web_admin_available = self.app is not None
+        except Exception as e:
+            self.app = None
+            self._web_admin_available = False
+            self._web_admin_init_error = str(e)
+            logger.error(
+                "[主动消息] Web 管理端初始化失败喵，已自动禁用，不影响插件主体功能。"
+                f" 可能是 FastAPI / Pydantic 依赖版本不兼容: {e}"
+            )
+        return self._web_admin_available
 
     def _setup_app(self) -> None:
         """创建 FastAPI 应用并装配中间件、路由与静态资源。"""
@@ -148,6 +183,8 @@ class WebConsoleServer:
 
             return await call_next(request)
 
+        from .api_routes import ApiRoutes
+
         routes = ApiRoutes(
             self.plugin,
             self.state_builder,
@@ -156,6 +193,7 @@ class WebConsoleServer:
             self.config,
             is_running_in_docker,
         )
+        self._api_routes = routes
         routes.register(self.app)
         self._mount_static_files()
 
@@ -296,11 +334,16 @@ class WebConsoleServer:
     # ------------------------------------------------------------------
     async def start(self) -> None:
         """启动 Web 控制台服务；任何失败都只影响 Web 端，不影响插件主体。"""
-        if not FASTAPI_AVAILABLE:
+        web_admin = self.config.get("web_admin", {})
+        if not web_admin.get("enabled", False):
+            logger.info("[主动消息] Web 管理端未启用喵。")
+            return
+
+        if not _ensure_fastapi_loaded():
             logger.error("[主动消息] 无法启动 Web 管理端喵: FastAPI 未安装")
             return
 
-        if not self._web_admin_available or not self.app:
+        if not self._ensure_app_ready() or not self.app:
             detail = (
                 f" 初始化失败原因: {self._web_admin_init_error}"
                 if self._web_admin_init_error
@@ -310,11 +353,6 @@ class WebConsoleServer:
                 "[主动消息] 无法启动 Web 管理端喵: 初始化未完成或依赖不兼容，已自动禁用。"
                 f"{detail}"
             )
-            return
-
-        web_admin = self.config.get("web_admin", {})
-        if not web_admin.get("enabled", False):
-            logger.info("[主动消息] Web 管理端未启用喵。")
             return
 
         host = str(web_admin.get("host", "127.0.0.1") or "127.0.0.1").strip()
@@ -396,9 +434,11 @@ class WebConsoleServer:
     async def stop(self) -> None:
         """停止 Web 控制台服务并释放连接与资源。"""
         await self.token_auth.stop_cleanup()
-        if self.server:
-            self.server.should_exit = True
-            self.server.force_exit = True
+        server = self.server
+        if server:
+            # 先优雅退出，让 uvicorn 执行 lifespan.shutdown() 以结束 LifespanOn.main 任务；
+            # 只有优雅退出超时后才置 force_exit 强制终止，避免每次重载泄漏 1 个 LifespanOn 任务。
+            server.should_exit = True
 
         if self.server_task:
             task = self.server_task
@@ -409,6 +449,8 @@ class WebConsoleServer:
                 logger.warning(
                     "[主动消息] Web 管理端未在 5 秒内停止喵，正在强制取消以释放端口。"
                 )
+                if server:
+                    server.force_exit = True
                 task.cancel()
                 try:
                     await task
@@ -417,5 +459,59 @@ class WebConsoleServer:
             except Exception as e:
                 logger.warning(f"[主动消息] 停止 Web 管理端时出现异常喵: {e!r}")
 
+        # 兜底清理可能残留的 uvicorn lifespan 任务（如极端异常/超时强制取消路径）
+        if server is not None:
+            lifespan = getattr(server, "lifespan", None)
+            if lifespan is not None:
+                lifespan_task = getattr(lifespan, "lifespan_task", None)
+                if lifespan_task is not None and not lifespan_task.done():
+                    try:
+                        await asyncio.wait_for(lifespan.shutdown(), timeout=2)
+                    except Exception:
+                        pass
+                    if not lifespan_task.done():
+                        lifespan_task.cancel()
+                        try:
+                            await lifespan_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+            self.server = None
+
+        fallback_tasks = list(getattr(self._api_routes, "_fallback_tasks", ()))
+        for ft in fallback_tasks:
+            if not ft.done():
+                ft.cancel()
+        if fallback_tasks:
+            await asyncio.gather(*fallback_tasks, return_exceptions=True)
+            if self._api_routes is not None:
+                self._api_routes._fallback_tasks.clear()
+
         self.realtime.clear()
+        if self._api_routes is not None:
+            self._api_routes.plugin = None
+            self._api_routes.state_builder = None
+            self._api_routes.realtime = None
+            self._api_routes.token_auth = None
+            self._api_routes.config = {}
+            self._api_routes = None
+        self.app = None
+        self._web_admin_available = False
+        self._clear_fastapi_caches()
         logger.info("[主动消息] Web 管理端已停止喵。")
+
+    @staticmethod
+    def _clear_fastapi_caches() -> None:
+        """清理 FastAPI 全局 lru_cache 对已卸载路由闭包函数的引用，防止热重载滞留旧插件实例。"""
+        import sys
+
+        for mod_name in ("fastapi.dependencies.models", "fastapi.dependencies.utils"):
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
+            for obj in vars(mod).values():
+                cache_clear = getattr(obj, "cache_clear", None)
+                if callable(cache_clear):
+                    try:
+                        cache_clear()
+                    except Exception:
+                        pass

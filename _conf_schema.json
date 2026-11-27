@@ -152,7 +152,7 @@
         }
       },
       "data_retention_settings": {
-        "description": "🗂️ 会话数据保留（清理长期未活跃的未启用会话）",
+        "description": "🗂️ 会话数据与附件保留（清理长期未活跃会话及旧附件）",
         "type": "object",
         "items": {
           "stale_session_days": {
@@ -165,6 +165,28 @@
               "step": 1
             },
             "hint": "只清理“未启用且最后活动时间早于该天数”的会话数据；启用中的会话与近期仍有事件的会话永不清理。填 0 表示不清理，默认 30 天。"
+          },
+          "attachment_retention_days": {
+            "description": "附件保留天数（attachments 目录）",
+            "type": "int",
+            "default": 30,
+            "slider": {
+              "min": 0,
+              "max": 365,
+              "step": 1
+            },
+            "hint": "自动清理插件数据目录 attachments/ 下超过该天数的旧附件文件；绝不触碰其他目录。填 0 表示不按时间清理，默认 30 天。"
+          },
+          "attachment_max_total_mb": {
+            "description": "附件目录最大总容量 (MiB)",
+            "type": "int",
+            "default": 2048,
+            "slider": {
+              "min": 0,
+              "max": 10240,
+              "step": 128
+            },
+            "hint": "当 attachments/ 总占用超过该上限时，按修改时间从最旧文件开始清理直至低于上限。填 0 表示不限容量，默认 2048 MiB（2 GiB）。"
           }
         }
       },

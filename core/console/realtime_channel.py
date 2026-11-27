@@ -5,12 +5,12 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-try:  # pragma: no cover - 取决于是否安装 FastAPI
+if TYPE_CHECKING:  # pragma: no cover - 仅类型检查，避免未启用独立 WebUI 时导入 FastAPI
     from fastapi import WebSocket
-except ImportError:  # pragma: no cover
-    WebSocket = Any  # type: ignore[assignment,misc]
+else:
+    WebSocket = Any
 
 
 class RealtimeChannel:

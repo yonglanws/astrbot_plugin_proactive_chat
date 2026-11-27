@@ -6,20 +6,24 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
+from contextlib import closing
 import copy
+import hashlib
 import json
 import os
-import uuid
+from pathlib import Path
+import sqlite3
+import time
 from typing import Any
-
-import aiofiles
-import aiofiles.os as aio_os
 
 from astrbot.api import logger
 
 
 _SNAPSHOT_CHUNK_SIZE = 64
 _MISSING = object()
+_SQLITE_BUSY_TIMEOUT_MS = 5000
+_SQLITE_CACHE_SIZE_KB = -2048  # 2 MiB max page cache
 
 
 def _clone_json_value(value: Any) -> Any:
@@ -34,89 +38,237 @@ def _clone_json_value(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
-async def _snapshot_session_data(session_data: dict) -> dict:
-    """分片合作式快照：每个会话原子克隆，片间让出事件循环以免阻塞心跳与网关。"""
-    if not isinstance(session_data, dict):
-        return _clone_json_value(session_data)
-    keys = list(session_data.keys())
-    snapshot: dict = {}
-    for index, key in enumerate(keys):
-        value = session_data.get(key, _MISSING)
-        if value is not _MISSING:
-            snapshot[key] = _clone_json_value(value)
-        if (index + 1) % _SNAPSHOT_CHUNK_SIZE == 0:
-            await asyncio.sleep(0)
-    return snapshot
+def _serialize_session_payload(value: Any) -> str:
+    """将单条会话状态序列化为紧凑 JSON（无多余缩进空格，节省 I/O 与内存）。"""
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _digest_payload(serialized: str) -> bytes:
+    """对紧凑 JSON 文本做 16 字节 blake2b 摘要，用于跳过未变更会话的重复写盘。"""
+    return hashlib.blake2b(serialized.encode("utf-8"), digest_size=16).digest()
+
+
+def _open_sqlite(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA cache_size={_SQLITE_CACHE_SIZE_KB}")
+    conn.execute("PRAGMA mmap_size=0")
+    conn.execute("PRAGMA temp_store=FILE")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            payload TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    return conn
 
 
 class SessionStore:
-    """负责 session_data.json 的读写、键规范化与无效数据清理。"""
+    """负责会话状态的持久化（SQLite KV + 增量脏写 + 旧 session_data.json 零丢失迁移）。"""
 
     def __init__(self, data_dir: Any, filename: str = "session_data.json") -> None:
-        self.data_dir = data_dir
-        self.session_data_file = data_dir / filename
+        self.data_dir = Path(data_dir)
+        self.session_data_file = self.data_dir / filename
+        self._persisted_digests: dict[str, bytes] = {}
+        self._db_initialized: bool = False
 
-    async def load(self) -> dict:
-        """从文件加载会话数据。"""
-        if await aio_os.path.exists(self.session_data_file):
+    @property
+    def session_db_file(self) -> Path:
+        """与 session_data_file 同目录同前缀的 SQLite KV 库路径。"""
+        return Path(self.session_data_file).with_suffix(".db")
+
+    def _migrate_legacy_json_sync(self, db_path: Path, json_path: Path) -> dict:
+        """一次性将历史 session_data.json 原子导入 SQLite KV，原文件备份不丢失。"""
+        raw_text = json_path.read_text(encoding="utf-8")
+        loaded_data = json.loads(raw_text)
+        if not isinstance(loaded_data, dict):
+            logger.warning(
+                "[主动消息] 会话数据文件结构无效喵，根节点应为对象，将使用空数据启动喵。"
+            )
+            return {}
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        rows: list[tuple[str, str, float]] = []
+        digests: dict[str, bytes] = {}
+        for session_id, payload in loaded_data.items():
+            sid = str(session_id)
+            serialized = _serialize_session_payload(payload)
+            rows.append((sid, serialized, now))
+            digests[sid] = _digest_payload(serialized)
+
+        with closing(_open_sqlite(db_path)) as conn:
+            with conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO sessions(session_id, payload, updated_at) "
+                    "VALUES (?, ?, ?)",
+                    rows,
+                )
+
+        self._persisted_digests = digests
+        self._db_initialized = True
+
+        backup_path = json_path.with_name(f"{json_path.name}.migrated.bak")
+        try:
+            if not backup_path.exists():
+                os.replace(json_path, backup_path)
+            else:
+                os.replace(
+                    json_path,
+                    json_path.with_name(f"{json_path.name}.migrated.{int(now)}.bak"),
+                )
+        except OSError as exc:
+            logger.warning(
+                f"[主动消息] 迁移完成后备份旧 session_data.json 失败喵（数据已安全入库）: {exc}"
+            )
+        logger.info(
+            f"[主动消息] 已将 {len(rows)} 个历史会话从 {json_path.name} 无损迁移至 SQLite ({db_path.name}) 喵。"
+        )
+        return loaded_data
+
+    def _load_sync(self) -> dict:
+        db_path = self.session_db_file
+        json_path = Path(self.session_data_file)
+
+        if db_path.exists():
             try:
-                async with aiofiles.open(self.session_data_file, encoding="utf-8") as f:
-                    content = await f.read()
-                    loaded_data = await asyncio.to_thread(json.loads, content)
-                    if isinstance(loaded_data, dict):
-                        return loaded_data
-                    logger.warning(
-                        "[主动消息] 会话数据文件结构无效喵，根节点应为对象，将使用空数据启动喵。"
-                    )
-                    return {}
-            except (OSError, json.JSONDecodeError) as e:
+                with closing(_open_sqlite(db_path)) as conn:
+                    rows = conn.execute(
+                        "SELECT session_id, payload FROM sessions"
+                    ).fetchall()
+                if rows or not json_path.exists():
+                    loaded: dict[str, Any] = {}
+                    digests: dict[str, bytes] = {}
+                    for sid, payload_text in rows:
+                        try:
+                            loaded[sid] = json.loads(payload_text)
+                            digests[sid] = _digest_payload(payload_text)
+                        except json.JSONDecodeError as exc:
+                            logger.warning(
+                                f"[主动消息] 跳过损坏的会话记录 {sid}: {exc}"
+                            )
+                    self._persisted_digests = digests
+                    self._db_initialized = True
+                    return loaded
+            except sqlite3.Error as exc:
                 logger.error(
-                    f"[主动消息] 加载会话数据失败喵: {e}，将使用空数据启动喵。"
+                    f"[主动消息] 读取 SQLite 会话库失败喵: {exc}，尝试回退读取 JSON 喵。"
+                )
+
+        if json_path.exists():
+            try:
+                return self._migrate_legacy_json_sync(db_path, json_path)
+            except (OSError, json.JSONDecodeError, sqlite3.Error) as exc:
+                logger.error(
+                    f"[主动消息] 加载/迁移会话数据失败喵: {exc}，将使用空数据启动喵。"
                 )
                 return {}
+
         return {}
 
-    async def save(self, session_data: dict) -> bool:
-        """将会话数据原子保存到文件，返回是否成功。
+    async def load(self) -> dict:
+        """从 SQLite KV（或首次自动迁移旧 session_data.json）加载会话数据。"""
+        return await asyncio.to_thread(self._load_sync)
 
-        先写入同目录临时文件，再用 ``os.replace`` 原子替换目标文件。
-        这样即使进程在写入过程中崩溃/断电，也不会留下半截 JSON 把
-        全部会话计数、排期与强度状态一起丢掉。
+    async def save(
+        self,
+        session_data: dict,
+        *,
+        dirty_sessions: Iterable[str] | None = None,
+    ) -> bool:
+        """将变更的会话增量原子保存到 SQLite KV，返回是否成功。
+
+        - 当传入 ``dirty_sessions`` 时，只序列化并 upsert/delete 脏会话，
+          彻底避免对全量 20MB+ session_data 做递归深拷贝与整文件重写。
+        - 当 ``dirty_sessions is None`` 时，逐条合作式序列化并与已持久化摘要比对，
+          只写入内容真正变化的条目，仍避免整树深拷贝与大字符串峰值。
         """
-        temp_file = self.session_data_file.with_name(
-            f"{self.session_data_file.name}.{uuid.uuid4().hex}.tmp"
-        )
-        # 分片克隆每条会话后交由线程池序列化与原子落盘，既不阻塞事件循环，
-        # 也不在 json.dumps 期间受到并发变更的 RuntimeError 干扰。
-        snapshot = await _snapshot_session_data(session_data)
+        if not isinstance(session_data, dict):
+            return False
 
-        def _write_atomic() -> None:
-            """同步写临时文件并原子替换；在线程池中执行避免阻塞事件循环。"""
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            content_to_write = json.dumps(
-                snapshot, indent=4, ensure_ascii=False
-            )
-            with temp_file.open("w", encoding="utf-8") as f:
-                f.write(content_to_write)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except (OSError, AttributeError):
-                    # 某些文件系统不支持 fsync，不影响原子替换语义。
-                    pass
-            os.replace(temp_file, self.session_data_file)
+        upserts: list[tuple[str, str, bytes]] = []
+        deletes: list[str] = []
+
+        if dirty_sessions is not None:
+            target_keys = list(dict.fromkeys(str(k) for k in dirty_sessions))
+            for index, key in enumerate(target_keys):
+                value = session_data.get(key, _MISSING)
+                if value is _MISSING:
+                    if key in self._persisted_digests:
+                        deletes.append(key)
+                else:
+                    serialized = _serialize_session_payload(value)
+                    digest = _digest_payload(serialized)
+                    if self._persisted_digests.get(key) != digest:
+                        upserts.append((key, serialized, digest))
+                if (index + 1) % _SNAPSHOT_CHUNK_SIZE == 0:
+                    await asyncio.sleep(0)
+        else:
+            keys = list(session_data.keys())
+            live_keys = set(keys)
+            for index, key in enumerate(keys):
+                value = session_data.get(key, _MISSING)
+                if value is _MISSING:
+                    live_keys.discard(key)
+                    continue
+                serialized = _serialize_session_payload(value)
+                digest = _digest_payload(serialized)
+                if self._persisted_digests.get(key) != digest:
+                    upserts.append((key, serialized, digest))
+                if (index + 1) % _SNAPSHOT_CHUNK_SIZE == 0:
+                    await asyncio.sleep(0)
+
+            for stale_key in list(self._persisted_digests.keys()):
+                if stale_key not in live_keys:
+                    deletes.append(stale_key)
+
+        db_path = self.session_db_file
+        if not upserts and not deletes and self._db_initialized and db_path.exists():
+            return True
+
+        def _commit_changes() -> None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            with closing(_open_sqlite(db_path)) as conn:
+                with conn:
+                    if upserts:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO sessions(session_id, payload, updated_at) "
+                            "VALUES (?, ?, ?)",
+                            [(sid, payload, now) for sid, payload, _ in upserts],
+                        )
+                    if deletes:
+                        conn.executemany(
+                            "DELETE FROM sessions WHERE session_id = ?",
+                            [(sid,) for sid in deletes],
+                        )
 
         try:
-            await asyncio.to_thread(_write_atomic)
+            await asyncio.to_thread(_commit_changes)
+            for sid, _, digest in upserts:
+                self._persisted_digests[sid] = digest
+            for sid in deletes:
+                self._persisted_digests.pop(sid, None)
+            self._db_initialized = True
             return True
-        except OSError as e:
-            logger.error(f"[主动消息] 保存会话数据失败喵: {e}")
-            try:
-                if temp_file.exists():
-                    temp_file.unlink()
-            except OSError:
-                pass
+        except (OSError, sqlite3.Error) as exc:
+            logger.error(f"[主动消息] 保存会话数据到 SQLite 失败喵: {exc}")
             return False
+
+    def clear_cache(self) -> None:
+        """卸载时清空内存摘要缓存。"""
+        self._persisted_digests.clear()
+        self._db_initialized = False
 
     # ------------------------------------------------------------------
     # 合并与规范化（保留旧逻辑以兼容历史数据）

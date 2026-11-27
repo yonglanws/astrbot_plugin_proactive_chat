@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 import json
 import time
 import weakref
@@ -18,10 +19,13 @@ from astrbot.api import logger
 from ..store.session_store import SessionStore
 
 INTENSITY_SEED_FILE = "intensity_seed.json"
-# 会话数据防抖窗口：窗口内的多次变更只落盘一次。
-DEFAULT_SAVE_DEBOUNCE_SECONDS = 1.5
+# 会话数据防抖窗口：窗口内的多次变更合并写盘一次，降低高频私聊写入开销。
+DEFAULT_SAVE_DEBOUNCE_SECONDS = 8.0
 # 未启用且长期无活动的会话默认保留天数（0 表示不清理）。
 DEFAULT_STALE_SESSION_DAYS = 30
+# attachments/ 目录默认保留天数与最大总容量（MiB），0 表示关闭对应限制。
+DEFAULT_ATTACHMENT_RETENTION_DAYS = 30
+DEFAULT_ATTACHMENT_MAX_TOTAL_MB = 2048
 
 # 同一数据目录下仍有待写数据的 StorageService。
 # 热重载会在同一进程内创建新实例；加载前必须先把旧实例的脏数据落盘，
@@ -43,6 +47,9 @@ class StorageService:
         # 合并写状态：版本号只增不减，落盘前比较版本可丢弃过期快照。
         self._save_version = 0
         self._saved_version = 0
+        self._dirty_sessions: set[str] = set()
+        self._explicit_dirty_pending = False
+        self._full_sync_needed = False
         self._save_task: asyncio.Task | None = None
         self._save_lock: asyncio.Lock | None = None
         self._save_lock_loop: asyncio.AbstractEventLoop | None = None
@@ -133,13 +140,43 @@ class StorageService:
             except Exception as e:
                 logger.warning(f"[主动消息] 保存合并后的会话数据失败喵: {e}")
 
-    async def save_data(self, *, immediate: bool = False) -> None:
+    def mark_dirty(self, session_id: str | None) -> None:
+        """显式标记单个会话为脏，供随后 save_data() 增量落盘（兼容无参 Mock）。"""
+        if session_id:
+            self._dirty_sessions.add(str(session_id))
+            self._explicit_dirty_pending = True
+
+    async def save_data(
+        self,
+        *,
+        immediate: bool = False,
+        session_id: str | None = None,
+        dirty_sessions: Iterable[str] | None = None,
+    ) -> None:
         """标记会话数据已变更，并把落盘合并到同一条串行路径。
 
-        默认防抖：1.5 秒内的多次变更只写一次，避免每条私聊消息都在
-        ``data_lock`` 内对整份 session_data.json 做 deepcopy + 落盘。
+        - 传入 ``session_id`` / ``dirty_sessions`` 或预先调用 ``mark_dirty()`` 时，
+          仅消耗本次显式脏标并在落盘时 upsert/delete 对应行；
+        - 若本次调用既未传显式脏会话、也未紧接 ``mark_dirty()``，则强制置位
+          ``_full_sync_needed = True``（无论队列里是否已有其他脏会话），
+          确保防抖窗口内混合调用方的无标记改动绝不漏写。
         ``immediate=True`` 用于插件卸载等必须立刻持久化的场景。
         """
+        has_explicit_dirty = False
+        if session_id:
+            self._dirty_sessions.add(str(session_id))
+            has_explicit_dirty = True
+        if dirty_sessions is not None:
+            for sid in dirty_sessions:
+                if sid:
+                    self._dirty_sessions.add(str(sid))
+            has_explicit_dirty = True
+        if self._explicit_dirty_pending:
+            self._explicit_dirty_pending = False
+            has_explicit_dirty = True
+        if not has_explicit_dirty:
+            self._full_sync_needed = True
+
         self._save_version += 1
         _PENDING_SAVES[self._save_key] = self
         if immediate:
@@ -195,9 +232,23 @@ class StorageService:
                 target_version = self._save_version
                 if self._saved_version >= target_version:
                     continue
-                saved = await self._store.save(self.plugin.session_data)
+                if self._full_sync_needed:
+                    batch_dirty: set[str] | None = None
+                else:
+                    batch_dirty = set(self._dirty_sessions)
+                self._dirty_sessions.clear()
+                self._full_sync_needed = False
+
+                saved = await self._store.save(
+                    self.plugin.session_data,
+                    dirty_sessions=batch_dirty,
+                )
                 if not saved:
                     # 保留脏标记与待写登记，下次变更或卸载时重试。
+                    if batch_dirty is None:
+                        self._full_sync_needed = True
+                    else:
+                        self._dirty_sessions.update(batch_dirty)
                     logger.error("[主动消息] 会话数据落盘失败喵，保留待写标记喵。")
                     return
                 self._saved_version = target_version
@@ -380,3 +431,129 @@ class StorageService:
             )
 
         return removed
+
+    # ------------------------------------------------------------------
+    # attachments/ 目录安全保留策略（仅限 data_dir/attachments 内部常规文件）
+    # ------------------------------------------------------------------
+    def _get_attachment_retention_settings(self) -> tuple[float, int]:
+        """读取附件保留天数与最大总容量（MiB），异常配置回退安全默认值。"""
+        config = getattr(self.plugin, "config", None)
+        days_raw: Any = DEFAULT_ATTACHMENT_RETENTION_DAYS
+        max_mb_raw: Any = DEFAULT_ATTACHMENT_MAX_TOTAL_MB
+        try:
+            private = config.get("private_settings", {}) if config is not None else {}
+            retention = (
+                private.get("data_retention_settings", {})
+                if isinstance(private, dict)
+                else {}
+            )
+            if isinstance(retention, dict):
+                days_raw = retention.get(
+                    "attachment_retention_days", DEFAULT_ATTACHMENT_RETENTION_DAYS
+                )
+                max_mb_raw = retention.get(
+                    "attachment_max_total_mb", DEFAULT_ATTACHMENT_MAX_TOTAL_MB
+                )
+        except Exception:
+            pass
+        try:
+            days = max(0.0, float(days_raw))
+        except (TypeError, ValueError):
+            days = float(DEFAULT_ATTACHMENT_RETENTION_DAYS)
+        try:
+            max_mb = max(0, int(max_mb_raw))
+        except (TypeError, ValueError):
+            max_mb = DEFAULT_ATTACHMENT_MAX_TOTAL_MB
+        return days, max_mb
+
+    def cleanup_attachments_sync(self, *, now: float | None = None) -> dict[str, int]:
+        """按 TTL 与容量上限清理 ``data_dir/attachments`` 内的过期/最旧常规文件。
+
+        安全边界：
+        - 严格限定在 ``(data_dir / 'attachments').resolve()`` 内部；
+        - 绝不跟随软链接，绝不删除目录或 ``attachments/`` 之外的任何路径。
+        """
+        data_dir = getattr(self.plugin, "data_dir", None)
+        if not data_dir:
+            return {"deleted_files": 0, "freed_bytes": 0}
+        attachments_root = Path(data_dir) / "attachments"
+        if not attachments_root.exists() or not attachments_root.is_dir():
+            return {"deleted_files": 0, "freed_bytes": 0}
+
+        retention_days, max_total_mb = self._get_attachment_retention_settings()
+        if retention_days <= 0 and max_total_mb <= 0:
+            return {"deleted_files": 0, "freed_bytes": 0}
+
+        try:
+            resolved_root = attachments_root.resolve()
+        except OSError:
+            return {"deleted_files": 0, "freed_bytes": 0}
+
+        current_time = time.time() if now is None else float(now)
+        cutoff = current_time - retention_days * 86400.0 if retention_days > 0 else 0.0
+        max_bytes = max_total_mb * 1024 * 1024 if max_total_mb > 0 else 0
+
+        entries: list[tuple[float, int, Path]] = []
+        for candidate in resolved_root.rglob("*"):
+            try:
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                resolved = candidate.resolve()
+                resolved.relative_to(resolved_root)
+                st = resolved.stat()
+                entries.append((st.st_mtime, st.st_size, resolved))
+            except (OSError, ValueError):
+                continue
+
+        deleted_files = 0
+        freed_bytes = 0
+        kept: list[tuple[float, int, Path]] = []
+        total_kept_bytes = 0
+
+        # 阶段 1：按 TTL 淘汰超时文件
+        for mtime, size, path in entries:
+            if retention_days > 0 and mtime < cutoff:
+                try:
+                    path.unlink()
+                    deleted_files += 1
+                    freed_bytes += size
+                except OSError:
+                    kept.append((mtime, size, path))
+                    total_kept_bytes += size
+            else:
+                kept.append((mtime, size, path))
+                total_kept_bytes += size
+
+        # 阶段 2：按容量上限从最旧文件开始淘汰
+        if max_bytes > 0 and total_kept_bytes > max_bytes:
+            kept.sort(key=lambda item: item[0])
+            for _mtime, size, path in kept:
+                if total_kept_bytes <= max_bytes:
+                    break
+                try:
+                    path.unlink()
+                    deleted_files += 1
+                    freed_bytes += size
+                    total_kept_bytes -= size
+                except OSError:
+                    continue
+
+        if deleted_files > 0:
+            logger.info(
+                f"[主动消息] 附件保留清理完成：删除 {deleted_files} 个旧文件，"
+                f"释放 {freed_bytes / (1024 * 1024):.1f} MiB 喵。"
+            )
+        return {"deleted_files": deleted_files, "freed_bytes": freed_bytes}
+
+    async def cleanup_attachments(self, *, now: float | None = None) -> dict[str, int]:
+        """在后台线程中安全执行附件清理，避免阻塞事件循环。"""
+        return await asyncio.to_thread(self.cleanup_attachments_sync, now=now)
+
+    def clear_cache(self) -> None:
+        """卸载时释放存储层内存状态。"""
+        self._dirty_sessions.clear()
+        self._explicit_dirty_pending = False
+        self._full_sync_needed = False
+        clear_fn = getattr(self._store, "clear_cache", None)
+        if callable(clear_fn):
+            clear_fn()

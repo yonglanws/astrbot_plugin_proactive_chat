@@ -256,10 +256,9 @@ def test_session_store_save_is_atomic(tmp_path):
     store = SessionStore(tmp_path)
     asyncio.run(store.save({UMO: {"unanswered_count": 2}}))
 
-    target = tmp_path / "session_data.json"
-    assert json.loads(target.read_text(encoding="utf-8")) == {
-        UMO: {"unanswered_count": 2}
-    }
+    reloaded = SessionStore(tmp_path)
+    assert asyncio.run(reloaded.load()) == {UMO: {"unanswered_count": 2}}
+    assert (tmp_path / "session_data.db").exists()
     assert not (tmp_path / "session_data.json.tmp").exists()
 
 
