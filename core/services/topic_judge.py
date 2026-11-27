@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -55,8 +56,65 @@ DEFAULT_TOPIC_JUDGE_SYSTEM = (
 )
 
 _SYSTEM_REMINDER_RE = re.compile(r"<system_reminder>.*?</system_reminder>", re.DOTALL)
-_IMAGE_RE = re.compile(r"\[(?:Image|历史图片|图片|表情)[^\]]*\]", re.IGNORECASE)
+_IMAGE_RE = re.compile(r"\[(?:Image|历史图片|图片|表情|语音)[^\]]*\]", re.IGNORECASE)
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
+_EDGE_PUNCT_RE = re.compile(
+    r"^[\s\.,!?;:~`·…—\-_+=/\\|@#$%^&*()\[\]{}<>\"'，。！？；：、～（）【】《》“”‘’]+|"
+    r"[\s\.,!?;:~`·…—\-_+=/\\|@#$%^&*()\[\]{}<>\"'，。！？；：、～（）【】《》“”‘’]+$"
+)
+_PURE_SYMBOL_RE = re.compile(r"^[\s\W_]+$", re.UNICODE)
+_TRIVIAL_FILLER_WORDS = frozenset(
+    {
+        "嗯",
+        "嗯嗯",
+        "嗯呢",
+        "嗯呐",
+        "嗯啊",
+        "哦",
+        "哦哦",
+        "噢",
+        "噢噢",
+        "喔",
+        "喔喔",
+        "好",
+        "好的",
+        "好哦",
+        "好吧",
+        "好哒",
+        "行",
+        "行吧",
+        "收到",
+        "了解",
+        "知道了",
+        "懂了",
+        "哈哈",
+        "哈哈哈",
+        "哈哈哈哈",
+        "呵呵",
+        "嘿嘿",
+        "嘻嘻",
+        "ok",
+        "okay",
+        "kk",
+        "yes",
+        "no",
+        "lol",
+    }
+)
+_TRIVIAL_REPEAT_CHARS = frozenset(
+    {"哈", "嗯", "哦", "噢", "喔", "呵", "嘿", "嘻", "啊", "呀", "h", "k", "o"}
+)
+_POST_PROACTIVE_ACK_WINDOW_SECONDS = 30.0
+
+
+def _normalize_provider_id_tuple(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(part or "").strip() for part in raw]
+    else:
+        return ()
+    return tuple(dict.fromkeys(item for item in items if item))
 
 
 @dataclass(frozen=True)
@@ -69,6 +127,7 @@ class TopicJudgeSettings:
     context_messages: int = 8
     fallback_resume_on_error: bool = True
     provider_id: str = ""
+    fallback_provider_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> TopicJudgeSettings:
@@ -108,6 +167,9 @@ class TopicJudgeSettings:
             context_messages=context_messages,
             fallback_resume_on_error=fallback,
             provider_id=str(raw.get("topic_judge_provider_id") or "").strip(),
+            fallback_provider_ids=_normalize_provider_id_tuple(
+                raw.get("topic_judge_fallback_provider_ids")
+            ),
         )
 
 
@@ -170,6 +232,12 @@ class TopicJudgeService:
                 "fallback": False,
             }
 
+        # 廉价启发式预过滤：跳过无意义单字/纯符号/重复消息/刚发主动消息后的极短附和，
+        # 避免不必要的 LLM 调用。问句及“在吗”等互动问候仍交给 LLM 判定。
+        heuristic = self._heuristic_precheck(session_id, text)
+        if heuristic is not None:
+            return heuristic
+
         try:
             history = await self._load_history_text(
                 session_id, settings.context_messages
@@ -183,52 +251,201 @@ class TopicJudgeService:
             .replace("{{unanswered_count}}", str(self._unanswered_count(session_id)))
         )
 
-        provider = await self._resolve_provider(session_id, settings)
-        if provider is None:
+        providers = await self._resolve_provider_chain(session_id, settings)
+        if not providers:
             return self._fallback(settings, "provider_missing")
 
-        try:
-            req = build_provider_request(
-                prompt=prompt,
-                session_id=session_id,
-                contexts=[],
-                system_prompt=DEFAULT_TOPIC_JUDGE_SYSTEM,
-                extra_parts=[],
-                conversation=None,
-            )
-            response = await asyncio.wait_for(
-                invoke_provider(provider, req),
-                timeout=settings.timeout_seconds,
-            )
-            raw_text = self._extract_text(response)
-            decision = self.parse_decision(raw_text)
-            if decision is None:
-                return self._fallback(settings, "unparseable_response")
-            new_topic, reason = decision
-            logger.info(
-                f"[主动消息] 话题判定：{'新话题' if new_topic else '旧话题/继续'}"
-                f"（{reason}）；会话 {session_id}"
-            )
-            return new_topic, {
-                "new_topic": bool(new_topic),
-                "reason": reason,
-                "mode": "llm_topic",
-                "fallback": False,
-                "raw": raw_text[:500],
-            }
-        except asyncio.TimeoutError:
-            logger.warning(
-                f"[主动消息] 话题判定超时（{settings.timeout_seconds:g}s），"
-                f"按 fallback_resume_on_error={settings.fallback_resume_on_error} 处理喵。"
-            )
-            return self._fallback(settings, "timeout")
-        except Exception as e:
-            logger.warning(f"[主动消息] 话题判定失败喵: {e}")
-            return self._fallback(settings, f"error:{type(e).__name__}")
+        last_failure_reason = "provider_missing"
+        for idx, provider in enumerate(providers):
+            try:
+                req = build_provider_request(
+                    prompt=prompt,
+                    session_id=session_id,
+                    contexts=[],
+                    system_prompt=DEFAULT_TOPIC_JUDGE_SYSTEM,
+                    extra_parts=[],
+                    conversation=None,
+                )
+                response = await asyncio.wait_for(
+                    invoke_provider(provider, req),
+                    timeout=settings.timeout_seconds,
+                )
+                raw_text = self._extract_text(response)
+                decision = self.parse_decision(raw_text)
+                if decision is None:
+                    last_failure_reason = "unparseable_response"
+                    continue
+                new_topic, reason = decision
+                logger.info(
+                    f"[主动消息] 话题判定：{'新话题' if new_topic else '旧话题/继续'}"
+                    f"（{reason}）；会话 {session_id}"
+                )
+                return new_topic, {
+                    "new_topic": bool(new_topic),
+                    "reason": reason,
+                    "mode": "llm_topic",
+                    "fallback": False,
+                    "message": text[:120],
+                    "raw": raw_text[:500],
+                }
+            except asyncio.TimeoutError:
+                last_failure_reason = "timeout"
+                if idx + 1 < len(providers):
+                    logger.warning(
+                        f"[主动消息] 话题判定主 Provider 超时（{settings.timeout_seconds:g}s），"
+                        "切换备用 Provider 重试喵。"
+                    )
+                else:
+                    logger.warning(
+                        f"[主动消息] 话题判定超时（{settings.timeout_seconds:g}s），"
+                        f"按 fallback_resume_on_error={settings.fallback_resume_on_error} 处理喵。"
+                    )
+            except Exception as e:
+                last_failure_reason = f"error:{type(e).__name__}"
+                if idx + 1 < len(providers):
+                    logger.warning(
+                        f"[主动消息] 话题判定 Provider 异常（{e}），切换备用 Provider 重试喵。"
+                    )
+                else:
+                    logger.warning(f"[主动消息] 话题判定失败喵: {e}")
+
+        return self._fallback(settings, last_failure_reason)
 
     # ------------------------------------------------------------------
     # 内部工具
     # ------------------------------------------------------------------
+    def _heuristic_precheck(
+        self, session_id: str, text: str
+    ) -> tuple[bool, dict[str, Any]] | None:
+        """Cheap pre-filter to skip LLM calls on trivial/duplicate/immediate-ack turns."""
+        stripped_media = _IMAGE_RE.sub(" ", text).strip()
+        if not stripped_media:
+            return False, {
+                "new_topic": False,
+                "reason": "heuristic_media_only",
+                "mode": "heuristic",
+                "fallback": False,
+                "message": text[:120],
+            }
+
+        has_question_mark = "?" in stripped_media or "？" in stripped_media
+        core = _EDGE_PUNCT_RE.sub("", stripped_media).strip()
+        if not core or _PURE_SYMBOL_RE.match(core):
+            return False, {
+                "new_topic": False,
+                "reason": "heuristic_symbols_only",
+                "mode": "heuristic",
+                "fallback": False,
+                "message": text[:120],
+            }
+
+        core_lower = core.lower()
+        if not has_question_mark:
+            if core_lower in _TRIVIAL_FILLER_WORDS or (
+                len(core_lower) <= 8
+                and len(set(core_lower)) == 1
+                and core_lower[0] in _TRIVIAL_REPEAT_CHARS
+            ):
+                return False, {
+                    "new_topic": False,
+                    "reason": "heuristic_trivial_filler",
+                    "mode": "heuristic",
+                    "fallback": False,
+                    "message": text[:120],
+                }
+
+        session_info = getattr(self.plugin, "session_data", {}).get(session_id)
+        if isinstance(session_info, dict):
+            last_judge = session_info.get("last_topic_judge")
+            if isinstance(last_judge, dict) and last_judge.get("new_topic") is False:
+                prev_msg = str(last_judge.get("message") or "").strip()
+                if prev_msg and prev_msg == text[:120]:
+                    return False, {
+                        "new_topic": False,
+                        "reason": "heuristic_duplicate_message",
+                        "mode": "heuristic",
+                        "fallback": False,
+                        "message": text[:120],
+                    }
+
+            if not has_question_mark and len(core) <= 6:
+                last_texts = session_info.get("last_proactive_texts")
+                if (
+                    isinstance(last_texts, list)
+                    and last_texts
+                    and str(last_texts[-1] or "").strip() == text
+                ):
+                    return False, {
+                        "new_topic": False,
+                        "reason": "heuristic_echo_proactive",
+                        "mode": "heuristic",
+                        "fallback": False,
+                        "message": text[:120],
+                    }
+                conv_state = session_info.get("conversation_state")
+                if isinstance(conv_state, dict):
+                    last_proactive_at = conv_state.get("last_proactive_at")
+                    try:
+                        last_ts = float(last_proactive_at or 0)
+                    except (TypeError, ValueError):
+                        last_ts = 0.0
+                    if (
+                        last_ts > 0
+                        and 0.0 <= (time.time() - last_ts) < _POST_PROACTIVE_ACK_WINDOW_SECONDS
+                        and len(core) <= 3
+                        and core not in {"在吗", "在嘛", "你好", "hi", "hey"}
+                    ):
+                        return False, {
+                            "new_topic": False,
+                            "reason": "heuristic_immediate_short_ack",
+                            "mode": "heuristic",
+                            "fallback": False,
+                            "message": text[:120],
+                        }
+        return None
+
+    async def _resolve_provider_chain(
+        self, session_id: str, settings: TopicJudgeSettings
+    ) -> list[Any]:
+        """Resolve primary + fallback + session default providers (deduplicated)."""
+        providers: list[Any] = []
+        seen_ids: set[int] = set()
+        plugin = self.plugin
+        manager = getattr(getattr(plugin, "context", None), "provider_manager", None)
+
+        async def _try_by_id(pid: str) -> None:
+            if not pid or manager is None:
+                return
+            try:
+                prov = await manager.get_provider_by_id(pid)
+                if prov is not None and id(prov) not in seen_ids:
+                    seen_ids.add(id(prov))
+                    providers.append(prov)
+            except Exception as e:
+                logger.warning(f"[主动消息] 话题判定 Provider({pid}) 不可用喵: {e}")
+
+        if settings.provider_id:
+            await _try_by_id(settings.provider_id)
+        for fb_id in settings.fallback_provider_ids:
+            await _try_by_id(fb_id)
+
+        # Compatibility: also honor tests that monkeypatch _resolve_provider directly
+        if not providers:
+            single = await self._resolve_provider(session_id, settings)
+            if single is not None and id(single) not in seen_ids:
+                seen_ids.add(id(single))
+                providers.append(single)
+        else:
+            llm_service = getattr(plugin, "llm_service", None)
+            if llm_service is not None:
+                try:
+                    default_prov = await llm_service.resolve_chat_provider(session_id)
+                    if default_prov is not None and id(default_prov) not in seen_ids:
+                        seen_ids.add(id(default_prov))
+                        providers.append(default_prov)
+                except Exception:
+                    pass
+        return providers
     def _unanswered_count(self, session_id: str) -> int:
         info = getattr(self.plugin, "session_data", {}).get(session_id, {})
         if not isinstance(info, dict):

@@ -55,6 +55,54 @@ class GenerationSettingsMixin:
                 raw = humanization.get("generation_settings")
         return GenerationSettings.from_dict(raw)
 
+    async def _resolve_provider_chain(
+        self,
+        session_id: str,
+        primary_id: str,
+        fallback_ids: tuple[str, ...],
+        *,
+        role_label: str,
+    ) -> list[Any]:
+        """Resolve primary + fallback + session default providers (deduplicated)."""
+        providers: list[Any] = []
+        seen_ids: set[int] = set()
+        manager = getattr(
+            getattr(self.plugin, "context", None), "provider_manager", None
+        )
+
+        async def _try_id(pid: str) -> None:
+            if not pid or manager is None:
+                return
+            try:
+                prov = await manager.get_provider_by_id(pid)
+                if prov is not None and id(prov) not in seen_ids:
+                    seen_ids.add(id(prov))
+                    providers.append(prov)
+            except Exception as e:
+                logger.warning(f"[主动消息] {role_label} 指定 Provider({pid}) 不可用喵: {e}")
+
+        if primary_id:
+            await _try_id(primary_id)
+        for fb_id in fallback_ids:
+            await _try_id(fb_id)
+
+        if not providers:
+            single = await self._resolve_provider(session_id, primary_id)
+            if single is not None and id(single) not in seen_ids:
+                seen_ids.add(id(single))
+                providers.append(single)
+        else:
+            llm_service = getattr(self.plugin, "llm_service", None)
+            if llm_service is not None:
+                try:
+                    default_prov = await llm_service.resolve_chat_provider(session_id)
+                    if default_prov is not None and id(default_prov) not in seen_ids:
+                        seen_ids.add(id(default_prov))
+                        providers.append(default_prov)
+                except Exception:
+                    pass
+        return providers
+
 
 class PlannerService(GenerationSettingsMixin):
     """生成前的轻量规划器。"""
@@ -72,10 +120,13 @@ class PlannerService(GenerationSettingsMixin):
         settings = self.get_settings(session_config)
         if not settings.planner_enabled:
             return None
-        provider = await self._resolve_provider(
-            session_id, settings.planner_provider_id
+        providers = await self._resolve_provider_chain(
+            session_id,
+            settings.planner_provider_id,
+            settings.planner_fallback_provider_ids,
+            role_label="planner",
         )
-        if provider is None:
+        if not providers:
             return None
 
         prompt = (
@@ -83,38 +134,46 @@ class PlannerService(GenerationSettingsMixin):
             "只输出 JSON：\n"
             '{"topic": "具体话题/切入细节", "goal": "这次想达到的目的", '
             '"tone": "语气", "avoid": "本轮要避免的事"}\n\n'
-            f"{context_text[:4000]}"
+            f"{context_text[:1500]}"
         )
-        try:
-            req = build_provider_request(
-                prompt=prompt,
-                session_id=session_id,
-                contexts=[],
-                system_prompt=_PLANNER_SYSTEM,
-                extra_parts=[],
-                conversation=None,
-            )
-            response = await asyncio.wait_for(
-                invoke_provider(provider, req),
-                timeout=settings.planner_timeout_seconds,
-            )
-            text = str(getattr(response, "completion_text", "") or "").strip()
-            data = _parse_json_object(text)
-            if not isinstance(data, dict):
+        for idx, provider in enumerate(providers):
+            try:
+                req = build_provider_request(
+                    prompt=prompt,
+                    session_id=session_id,
+                    contexts=[],
+                    system_prompt=_PLANNER_SYSTEM,
+                    extra_parts=[],
+                    conversation=None,
+                )
+                response = await asyncio.wait_for(
+                    invoke_provider(provider, req),
+                    timeout=settings.planner_timeout_seconds,
+                )
+                text = str(getattr(response, "completion_text", "") or "").strip()
+                data = _parse_json_object(text)
+                if not isinstance(data, dict):
+                    return None
+                plan = {
+                    "topic": str(data.get("topic") or "").strip()[:200],
+                    "goal": str(data.get("goal") or "").strip()[:200],
+                    "tone": str(data.get("tone") or "").strip()[:100],
+                    "avoid": str(data.get("avoid") or "").strip()[:200],
+                }
+                if any(plan.values()):
+                    logger.info("[主动消息] planner 已生成本轮写作计划喵。")
+                    return plan
                 return None
-            plan = {
-                "topic": str(data.get("topic") or "").strip()[:200],
-                "goal": str(data.get("goal") or "").strip()[:200],
-                "tone": str(data.get("tone") or "").strip()[:100],
-                "avoid": str(data.get("avoid") or "").strip()[:200],
-            }
-            if any(plan.values()):
-                logger.info("[主动消息] planner 已生成本轮写作计划喵。")
-                return plan
-        except asyncio.TimeoutError:
-            logger.warning("[主动消息] planner 超时，降级为单阶段生成喵。")
-        except Exception as e:
-            logger.warning(f"[主动消息] planner 失败，降级为单阶段生成喵: {e}")
+            except asyncio.TimeoutError:
+                if idx + 1 < len(providers):
+                    logger.warning("[主动消息] planner 主 Provider 超时，切换备用 Provider 重试喵。")
+                else:
+                    logger.warning("[主动消息] planner 超时，降级为单阶段生成喵。")
+            except Exception as e:
+                if idx + 1 < len(providers):
+                    logger.warning(f"[主动消息] planner Provider 失败（{e}），切换备用 Provider 重试喵。")
+                else:
+                    logger.warning(f"[主动消息] planner 失败，降级为单阶段生成喵: {e}")
         return None
 
     async def _resolve_provider(self, session_id: str, provider_id: str) -> Any:
@@ -167,10 +226,13 @@ class CriticService(GenerationSettingsMixin):
                 "reason": "empty",
                 "rewritten": False,
             }
-        provider = await self._resolve_provider(
-            session_id, settings.critic_provider_id
+        providers = await self._resolve_provider_chain(
+            session_id,
+            settings.critic_provider_id,
+            settings.critic_fallback_provider_ids,
+            role_label="critic",
         )
-        if provider is None:
+        if not providers:
             return {
                 "enabled": True,
                 "allowed": True,
@@ -185,67 +247,74 @@ class CriticService(GenerationSettingsMixin):
             "只输出 JSON：\n"
             '{"pass": true 或 false, "reason": "一句理由", '
             '"rewrite": "如果不通过，给出一句改写；通过则留空"}\n\n'
-            f"上下文：\n{context_text[:2500]}\n\n"
+            f"上下文：\n{context_text[:1500]}\n\n"
             f"待审阅消息：\n{content[:1000]}"
         )
-        try:
-            req = build_provider_request(
-                prompt=prompt,
-                session_id=session_id,
-                contexts=[],
-                system_prompt=_CRITIC_SYSTEM,
-                extra_parts=[],
-                conversation=None,
-            )
-            response = await asyncio.wait_for(
-                invoke_provider(provider, req),
-                timeout=settings.critic_timeout_seconds,
-            )
-            raw = str(getattr(response, "completion_text", "") or "").strip()
-            data = _parse_json_object(raw)
-            if not isinstance(data, dict) or "pass" not in data:
+        for idx, provider in enumerate(providers):
+            try:
+                req = build_provider_request(
+                    prompt=prompt,
+                    session_id=session_id,
+                    contexts=[],
+                    system_prompt=_CRITIC_SYSTEM,
+                    extra_parts=[],
+                    conversation=None,
+                )
+                response = await asyncio.wait_for(
+                    invoke_provider(provider, req),
+                    timeout=settings.critic_timeout_seconds,
+                )
+                raw = str(getattr(response, "completion_text", "") or "").strip()
+                data = _parse_json_object(raw)
+                if not isinstance(data, dict) or "pass" not in data:
+                    return {
+                        "enabled": True,
+                        "allowed": True,
+                        "text": content,
+                        "reason": "unparseable",
+                        "rewritten": False,
+                    }
+                passed = data.get("pass")
+                if isinstance(passed, str):
+                    passed = passed.strip().lower() in {"true", "1", "yes", "是"}
+                else:
+                    passed = bool(passed)
+                reason = str(data.get("reason") or "")[:200]
+                rewrite = str(data.get("rewrite") or "").strip()
+                if passed:
+                    return {
+                        "enabled": True,
+                        "allowed": True,
+                        "text": content,
+                        "reason": reason,
+                        "rewritten": False,
+                    }
+                if rewrite:
+                    logger.info(f"[主动消息] critic 改写了消息喵：{reason}")
+                    return {
+                        "enabled": True,
+                        "allowed": True,
+                        "text": rewrite,
+                        "reason": reason,
+                        "rewritten": True,
+                    }
                 return {
                     "enabled": True,
-                    "allowed": True,
+                    "allowed": False,
                     "text": content,
-                    "reason": "unparseable",
+                    "reason": reason or "critic_rejected",
                     "rewritten": False,
                 }
-            passed = data.get("pass")
-            if isinstance(passed, str):
-                passed = passed.strip().lower() in {"true", "1", "yes", "是"}
-            else:
-                passed = bool(passed)
-            reason = str(data.get("reason") or "")[:200]
-            rewrite = str(data.get("rewrite") or "").strip()
-            if passed:
-                return {
-                    "enabled": True,
-                    "allowed": True,
-                    "text": content,
-                    "reason": reason,
-                    "rewritten": False,
-                }
-            if rewrite:
-                logger.info(f"[主动消息] critic 改写了消息喵：{reason}")
-                return {
-                    "enabled": True,
-                    "allowed": True,
-                    "text": rewrite,
-                    "reason": reason,
-                    "rewritten": True,
-                }
-            return {
-                "enabled": True,
-                "allowed": False,
-                "text": content,
-                "reason": reason or "critic_rejected",
-                "rewritten": False,
-            }
-        except asyncio.TimeoutError:
-            logger.warning("[主动消息] critic 超时，按通过处理喵。")
-        except Exception as e:
-            logger.warning(f"[主动消息] critic 失败，按通过处理喵: {e}")
+            except asyncio.TimeoutError:
+                if idx + 1 < len(providers):
+                    logger.warning("[主动消息] critic 主 Provider 超时，切换备用 Provider 重试喵。")
+                else:
+                    logger.warning("[主动消息] critic 超时，按通过处理喵。")
+            except Exception as e:
+                if idx + 1 < len(providers):
+                    logger.warning(f"[主动消息] critic Provider 失败（{e}），切换备用 Provider 重试喵。")
+                else:
+                    logger.warning(f"[主动消息] critic 失败，按通过处理喵: {e}")
         return {
             "enabled": True,
             "allowed": True,

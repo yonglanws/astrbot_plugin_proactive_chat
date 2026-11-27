@@ -169,24 +169,30 @@
           "attachment_retention_days": {
             "description": "附件保留天数（attachments 目录）",
             "type": "int",
-            "default": 30,
+            "default": 7,
             "slider": {
               "min": 0,
               "max": 365,
               "step": 1
             },
-            "hint": "自动清理插件数据目录 attachments/ 下超过该天数的旧附件文件；绝不触碰其他目录。填 0 表示不按时间清理，默认 30 天。"
+            "hint": "自动清理插件数据目录 attachments/ 下超过该天数的旧附件文件；绝不触碰其他目录。填 0 表示不按时间清理，默认 7 天。"
           },
           "attachment_max_total_mb": {
             "description": "附件目录最大总容量 (MiB)",
             "type": "int",
-            "default": 2048,
+            "default": 256,
             "slider": {
               "min": 0,
               "max": 10240,
               "step": 128
             },
-            "hint": "当 attachments/ 总占用超过该上限时，按修改时间从最旧文件开始清理直至低于上限。填 0 表示不限容量，默认 2048 MiB（2 GiB）。"
+            "hint": "当 attachments/ 总占用超过该上限时，按修改时间从最旧文件开始清理直至低于上限。填 0 表示不限容量，默认 256 MiB。"
+          },
+          "persist_audio_attachments": {
+            "description": "持久化原始语音附件到 attachments/",
+            "type": "bool",
+            "default": false,
+            "hint": "默认关闭：补写平台历史时用轻量文本占位符代替复制原始 .wav/.silk 语音文件，避免 attachments/ 体积膨胀。仅在需要回放历史语音时开启。"
           }
         }
       },
@@ -377,6 +383,12 @@
             "default": "",
             "_special": "select_provider",
             "hint": "留空使用当前会话的聊天 Provider；可从 AstrBot 已加载的 Provider 中选择一个更便宜/更快的。"
+          },
+          "topic_judge_fallback_provider_ids": {
+            "description": "话题判定备用 Provider ID 列表（可选）",
+            "type": "list",
+            "default": [],
+            "hint": "主 Provider 超时或异常时按顺序尝试的备用 Provider ID，最后自动回退会话默认 Provider。"
           }
         }
       },
@@ -1081,12 +1093,24 @@
                 "_special": "select_provider",
                 "hint": "留空使用当前聊天 Provider；可从 AstrBot 已加载的 Provider 中选择。"
               },
+              "planner_fallback_provider_ids": {
+                "description": "🧠 planner 备用 Provider 列表",
+                "type": "list",
+                "default": [],
+                "hint": "planner 主 Provider 报错/超时时依次尝试的备用 Provider ID。"
+              },
               "critic_provider_id": {
                 "description": "🧠 critic 专用 Provider",
                 "type": "string",
                 "default": "",
                 "_special": "select_provider",
                 "hint": "留空使用当前聊天 Provider；可从 AstrBot 已加载的 Provider 中选择。"
+              },
+              "critic_fallback_provider_ids": {
+                "description": "🧠 critic 备用 Provider 列表",
+                "type": "list",
+                "default": [],
+                "hint": "critic 主 Provider 报错/超时时依次尝试的备用 Provider ID。"
               }
             }
           }

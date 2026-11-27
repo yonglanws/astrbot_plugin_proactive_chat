@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
+from functools import lru_cache
 import math
 import random
 import re
@@ -31,7 +32,29 @@ from ..adapters.astrbot_event import (
     resolve_message_type,
 )
 from ..adapters.astrbot_platform import find_platform_by_id
-from ..domain.delivery_report import DeliveryReport, is_permanent_delivery_error
+from ..domain.delivery_report import (
+    DeliveryReport,
+    is_media_download_error,
+    is_permanent_delivery_error,
+)
+
+_DEFAULT_SPLIT_RE = re.compile(r".*?[。？！~…\n]+|.+$", re.DOTALL | re.MULTILINE)
+
+
+@lru_cache(maxsize=64)
+def _compile_cleanup_re(rule: str) -> re.Pattern[str]:
+    return re.compile(rule)
+
+
+@lru_cache(maxsize=64)
+def _compile_words_re(words: tuple[str, ...]) -> re.Pattern[str]:
+    escaped_words = sorted((re.escape(word) for word in words), key=len, reverse=True)
+    return re.compile(f"(.*?({'|'.join(escaped_words)})|.+$)", re.DOTALL)
+
+
+@lru_cache(maxsize=64)
+def _compile_split_re(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.DOTALL | re.MULTILINE)
 
 _ACTIVE_DECORATE_COUNTER: ContextVar[list[int] | None] = ContextVar(
     "_proactive_active_decorate_counter", default=None
@@ -94,7 +117,7 @@ class SenderService:
         content_cleanup_pattern: re.Pattern[str] | None = None
         if content_cleanup_rule:
             try:
-                content_cleanup_pattern = re.compile(content_cleanup_rule)
+                content_cleanup_pattern = _compile_cleanup_re(str(content_cleanup_rule))
             except re.error:
                 logger.error(
                     "[主动消息] 内容清理正则表达式错误，将跳过内容清理并保留原始分段: "
@@ -107,10 +130,7 @@ class SenderService:
             if not split_words:
                 return [text]
 
-            escaped_words = sorted(
-                [re.escape(word) for word in split_words], key=len, reverse=True
-            )
-            pattern = re.compile(f"(.*?({'|'.join(escaped_words)})|.+$)", re.DOTALL)
+            pattern = _compile_words_re(tuple(str(w) for w in split_words))
 
             segments = pattern.findall(text)
             result: list[str] = []
@@ -136,21 +156,14 @@ class SenderService:
         try:
             # 用 finditer + group(0) 取完整匹配，避免用户在正则里写捕获组时
             # findall 返回 tuple，后续 .strip() 直接崩溃。
-            split_response = [
-                match.group(0)
-                for match in re.finditer(
-                    regex_pattern, text, re.DOTALL | re.MULTILINE
-                )
-            ]
+            compiled_split = _compile_split_re(str(regex_pattern))
+            split_response = [match.group(0) for match in compiled_split.finditer(text)]
         except re.error:
             logger.error(
                 f"[主动消息] 分段回复正则表达式错误，使用默认分段方式: {traceback.format_exc()}"
             )
             split_response = [
-                match.group(0)
-                for match in re.finditer(
-                    r".*?[。？！~…\n]+|.+$", text, re.DOTALL | re.MULTILINE
-                )
+                match.group(0) for match in _DEFAULT_SPLIT_RE.finditer(text)
             ]
 
         result: list[str] = []
@@ -322,15 +335,73 @@ class SenderService:
     # ------------------------------------------------------------------
     # 平台流水补写
     # ------------------------------------------------------------------
+    def _should_persist_audio_attachments(self) -> bool:
+        """默认不复制原始 .wav/.silk 语音文件到 attachments/，仅在显式开启时持久化。"""
+        config = getattr(self.plugin, "config", None)
+        if config is None or not hasattr(config, "get"):
+            return False
+        try:
+            private = config.get("private_settings", {}) or {}
+            retention = (
+                private.get("data_retention_settings", {})
+                if isinstance(private, dict)
+                else {}
+            )
+            if isinstance(retention, dict):
+                raw = retention.get("persist_audio_attachments", False)
+                if isinstance(raw, str):
+                    return raw.strip().lower() in {"true", "1", "yes", "on", "是"}
+                return bool(raw)
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _extract_chain_components(chain: Any) -> list[Any]:
+        raw = getattr(chain, "chain", None)
+        if raw is not None:
+            return list(raw)
+        if isinstance(chain, (list, tuple)):
+            return list(chain)
+        return []
+
+    def _sanitize_chain_for_history(
+        self, chain: MessageChain, *, transcript: str | None = None
+    ) -> MessageChain:
+        """当未开启原始语音附件持久化时，将 Record 替换为轻量文本占位符，避免 1.35MB .wav 膨胀。"""
+        components = self._extract_chain_components(chain)
+        if not components or self._should_persist_audio_attachments():
+            return chain
+        if not any(isinstance(comp, Record) for comp in components):
+            return chain
+        clean_transcript = str(transcript or "").strip()
+        placeholder = f"[语音消息] {clean_transcript}" if clean_transcript else "[语音消息]"
+        has_plain = any(isinstance(comp, Plain) for comp in components)
+        sanitized: list[Any] = []
+        added_placeholder = False
+        for comp in components:
+            if isinstance(comp, Record):
+                if not added_placeholder:
+                    sanitized.append(
+                        Plain(text="[语音消息]" if has_plain else placeholder)
+                    )
+                    added_placeholder = True
+            else:
+                sanitized.append(comp)
+        return MessageChain(sanitized)
+
     async def persist_proactive_message_to_platform_history(
         self,
         session_id: str,
         chain: MessageChain,
+        *,
+        transcript: str | None = None,
     ) -> None:
         """将主动消息补写入平台消息流水。
 
         主动消息不经过真实事件，平台侧不会自动落库，故在此显式补写；
-        webchat 平台与缺少历史管理器时静默跳过。
+        webchat 平台与缺少历史管理器时静默跳过。默认不复制原始语音文件
+        到 attachments/，改以轻量文本占位入库，避免 2GB+ .wav 附件膨胀。
         """
         plugin = self.plugin
         try:
@@ -358,10 +429,15 @@ class SenderService:
             if not callable(insert_attachment):
                 return
 
+            persist_chain = self._sanitize_chain_for_history(
+                chain, transcript=transcript
+            )
             attachments_dir = Path(plugin.data_dir) / "attachments"
-            attachments_dir.mkdir(parents=True, exist_ok=True)
+            persist_components = self._extract_chain_components(persist_chain)
+            if any(not isinstance(comp, Plain) for comp in persist_components):
+                attachments_dir.mkdir(parents=True, exist_ok=True)
             message_parts = await message_chain_to_storage_message_parts(
-                chain,
+                persist_chain,
                 insert_attachment=insert_attachment,
                 attachments_dir=attachments_dir,
             )
@@ -428,6 +504,7 @@ class SenderService:
             await self.persist_proactive_message_to_platform_history(session_id, chain)
             return True
         except Exception as e:
+            err_str = str(e)
             self._record_send_error(session_id, e)
             logger.error(f"[主动消息] 通过平台 {p_id} 发送失败喵: {e}")
             logger.debug(traceback.format_exc())
@@ -440,7 +517,28 @@ class SenderService:
                         )
                     )
                 )
-            return await self.send_chain_via_core_api(session_id, chain)
+            # 富媒体下载失败（如 QQ 官方 40093007）且链内含文本时，降级发送纯文本一次。
+            if is_media_download_error(err_str) and any(
+                isinstance(c, Record) for c in components
+            ):
+                plain_only = [c for c in components if not isinstance(c, Record)]
+                if plain_only:
+                    try:
+                        downgraded = MessageChain(plain_only)
+                        await target_platform.send_by_session(session_obj, downgraded)
+                        self._last_send_errors.pop(session_id, None)
+                        await self.persist_proactive_message_to_platform_history(
+                            session_id, downgraded
+                        )
+                        return True
+                    except Exception as retry_err:
+                        self._record_send_error(session_id, retry_err)
+                        logger.error(
+                            f"[主动消息] 平台 {p_id} 语音降级纯文本发送失败喵: {retry_err}"
+                        )
+            # 运行中平台实例已执行过 send_by_session 并失败，不再经核心 API 重复发送
+            # （核心 API 最终会调用同一平台的 send_by_session，造成 2x 重试风暴）。
+            return False
 
     async def send_chain_via_core_api(
         self, session_id: str, chain: MessageChain

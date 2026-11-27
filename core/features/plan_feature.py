@@ -65,14 +65,17 @@ class PlanFeature:
         )
 
 
+_MAX_GENERATION_CONTEXT_CHARS = 1500
+
+
 def build_generation_context(ctx: Any) -> str:
-    """把关系状态、意图、记忆、话题账本与最近历史压成规划上下文。"""
+    """把关系状态、意图、记忆、话题账本与最近历史压成规划上下文（上限 1500 字符）。"""
     extra = ctx.extra or {}
     humanization = extra.get("humanization") or {}
     lines: list[str] = []
     system_prompt = str(extra.get("system_prompt") or "").strip()
     if system_prompt:
-        lines.append(f"当前人格设定摘要：\n{system_prompt[:600]}")
+        lines.append(f"当前人格设定摘要：\n{system_prompt[:300]}")
     intent_label = humanization.get("intent_label")
     if intent_label:
         lines.append(f"本轮意图：{intent_label}")
@@ -94,13 +97,13 @@ def build_generation_context(ctx: Any) -> str:
         lines.append(f"对方活跃时段：{rhythm['active_hours_label']}")
     memory_context = str(extra.get("memory_context") or "").strip()
     if memory_context:
-        lines.append(f"长期记忆：\n{memory_context[:1200]}")
+        lines.append(f"长期记忆：\n{memory_context[:450]}")
     topic_context = str(extra.get("topic_context") or "").strip()
     if topic_context:
-        lines.append(f"话题账本：\n{topic_context[:1200]}")
+        lines.append(f"话题账本：\n{topic_context[:450]}")
     history = extra.get("history") or []
     recent = []
-    for item in list(history)[-6:]:
+    for item in list(history)[-4:]:
         if isinstance(item, dict):
             role = item.get("role", "unknown")
             content = str(item.get("content") or "").strip()
@@ -108,7 +111,7 @@ def build_generation_context(ctx: Any) -> str:
             role = getattr(item, "role", "unknown")
             content = str(getattr(item, "content", "") or "").strip()
         if content:
-            recent.append(f"{role}: {content[:160]}")
+            recent.append(f"{role}: {content[:120]}")
     if recent:
         lines.append("最近对话：\n" + "\n".join(recent))
-    return "\n".join(lines)
+    return "\n".join(lines)[:_MAX_GENERATION_CONTEXT_CHARS]

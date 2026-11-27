@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
-from contextlib import closing
 import copy
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -24,6 +24,7 @@ _SNAPSHOT_CHUNK_SIZE = 64
 _MISSING = object()
 _SQLITE_BUSY_TIMEOUT_MS = 5000
 _SQLITE_CACHE_SIZE_KB = -2048  # 2 MiB max page cache
+_SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 67108864  # 64 MiB WAL size cap
 
 
 def _clone_json_value(value: Any) -> Any:
@@ -53,11 +54,18 @@ def _digest_payload(serialized: str) -> bytes:
     return hashlib.blake2b(serialized.encode("utf-8"), digest_size=16).digest()
 
 
-def _open_sqlite(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+def _open_sqlite(
+    db_path: Path, *, check_same_thread: bool = False
+) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        str(db_path),
+        timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        check_same_thread=check_same_thread,
+    )
     conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA journal_size_limit={_SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
     conn.execute(f"PRAGMA cache_size={_SQLITE_CACHE_SIZE_KB}")
     conn.execute("PRAGMA mmap_size=0")
     conn.execute("PRAGMA temp_store=FILE")
@@ -68,6 +76,12 @@ def _open_sqlite(db_path: Path) -> sqlite3.Connection:
             payload TEXT NOT NULL,
             updated_at REAL NOT NULL
         )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
+        ON sessions(updated_at DESC)
         """
     )
     return conn
@@ -81,11 +95,50 @@ class SessionStore:
         self.session_data_file = self.data_dir / filename
         self._persisted_digests: dict[str, bytes] = {}
         self._db_initialized: bool = False
+        self._conn_lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+        self._conn_db_path: Path | None = None
 
     @property
     def session_db_file(self) -> Path:
         """与 session_data_file 同目录同前缀的 SQLite KV 库路径。"""
         return Path(self.session_data_file).with_suffix(".db")
+
+    def _get_conn_locked(self, db_path: Path) -> sqlite3.Connection:
+        """在持锁状态下复用持久 SQLite 连接；仅在初始化/路径变更时执行 PRAGMA 与 DDL。"""
+        if (
+            self._conn is not None
+            and self._conn_db_path == db_path
+            and db_path.exists()
+        ):
+            return self._conn
+        self._close_conn_locked()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = _open_sqlite(db_path, check_same_thread=False)
+        self._conn = conn
+        self._conn_db_path = db_path
+        return conn
+
+    def _close_conn_locked(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._conn_db_path = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """显式关闭持久 SQLite 连接。"""
+        with self._conn_lock:
+            self._close_conn_locked()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _migrate_legacy_json_sync(self, db_path: Path, json_path: Path) -> dict:
         """一次性将历史 session_data.json 原子导入 SQLite KV，原文件备份不丢失。"""
@@ -97,7 +150,6 @@ class SessionStore:
             )
             return {}
 
-        db_path.parent.mkdir(parents=True, exist_ok=True)
         now = time.time()
         rows: list[tuple[str, str, float]] = []
         digests: dict[str, bytes] = {}
@@ -107,7 +159,8 @@ class SessionStore:
             rows.append((sid, serialized, now))
             digests[sid] = _digest_payload(serialized)
 
-        with closing(_open_sqlite(db_path)) as conn:
+        with self._conn_lock:
+            conn = self._get_conn_locked(db_path)
             with conn:
                 conn.executemany(
                     "INSERT OR REPLACE INTO sessions(session_id, payload, updated_at) "
@@ -142,7 +195,8 @@ class SessionStore:
 
         if db_path.exists():
             try:
-                with closing(_open_sqlite(db_path)) as conn:
+                with self._conn_lock:
+                    conn = self._get_conn_locked(db_path)
                     rows = conn.execute(
                         "SELECT session_id, payload FROM sessions"
                     ).fetchall()
@@ -161,6 +215,8 @@ class SessionStore:
                     self._db_initialized = True
                     return loaded
             except sqlite3.Error as exc:
+                with self._conn_lock:
+                    self._close_conn_locked()
                 logger.error(
                     f"[主动消息] 读取 SQLite 会话库失败喵: {exc}，尝试回退读取 JSON 喵。"
                 )
@@ -188,73 +244,121 @@ class SessionStore:
     ) -> bool:
         """将变更的会话增量原子保存到 SQLite KV，返回是否成功。
 
-        - 当传入 ``dirty_sessions`` 时，只序列化并 upsert/delete 脏会话，
-          彻底避免对全量 20MB+ session_data 做递归深拷贝与整文件重写。
-        - 当 ``dirty_sessions is None`` 时，逐条合作式序列化并与已持久化摘要比对，
-          只写入内容真正变化的条目，仍避免整树深拷贝与大字符串峰值。
+        所有 JSON 序列化、blake2b 摘要与 SQLite 写入均在工作线程内执行，
+        避免大 session_data 在主事件循环上造成百毫秒级卡顿；复用的持久
+        SQLite 连接仅在首次初始化时执行 WAL PRAGMA 与 DDL。
         """
         if not isinstance(session_data, dict):
             return False
 
-        upserts: list[tuple[str, str, bytes]] = []
-        deletes: list[str] = []
-
-        if dirty_sessions is not None:
+        # 在事件循环上仅做极轻量的顶层引用快照（微秒级），不做 JSON 序列化。
+        is_dirty_mode = dirty_sessions is not None
+        if is_dirty_mode:
             target_keys = list(dict.fromkeys(str(k) for k in dirty_sessions))
-            for index, key in enumerate(target_keys):
-                value = session_data.get(key, _MISSING)
-                if value is _MISSING:
-                    if key in self._persisted_digests:
-                        deletes.append(key)
-                else:
-                    serialized = _serialize_session_payload(value)
-                    digest = _digest_payload(serialized)
-                    if self._persisted_digests.get(key) != digest:
-                        upserts.append((key, serialized, digest))
-                if (index + 1) % _SNAPSHOT_CHUNK_SIZE == 0:
-                    await asyncio.sleep(0)
+            snapshot_items: list[tuple[str, Any]] = [
+                (key, session_data.get(key, _MISSING)) for key in target_keys
+            ]
+            live_keys: set[str] | None = None
         else:
             keys = list(session_data.keys())
-            live_keys = set(keys)
-            for index, key in enumerate(keys):
+            snapshot_items = []
+            live_keys = set()
+            for key in keys:
                 value = session_data.get(key, _MISSING)
                 if value is _MISSING:
-                    live_keys.discard(key)
                     continue
-                serialized = _serialize_session_payload(value)
-                digest = _digest_payload(serialized)
-                if self._persisted_digests.get(key) != digest:
-                    upserts.append((key, serialized, digest))
-                if (index + 1) % _SNAPSHOT_CHUNK_SIZE == 0:
-                    await asyncio.sleep(0)
+                snapshot_items.append((str(key), value))
+                live_keys.add(str(key))
 
-            for stale_key in list(self._persisted_digests.keys()):
-                if stale_key not in live_keys:
-                    deletes.append(stale_key)
-
+        known_digests = dict(self._persisted_digests)
         db_path = self.session_db_file
-        if not upserts and not deletes and self._db_initialized and db_path.exists():
-            return True
+        already_initialized = self._db_initialized
 
-        def _commit_changes() -> None:
-            db_path.parent.mkdir(parents=True, exist_ok=True)
+        def _serialize_batch(
+            items: list[tuple[str, Any]],
+        ) -> tuple[list[tuple[str, str, bytes]], list[str], list[str]]:
+            upserts_local: list[tuple[str, str, bytes]] = []
+            deletes_local: list[str] = []
+            retry_keys_local: list[str] = []
+            for key, value in items:
+                if value is _MISSING:
+                    if key in known_digests:
+                        deletes_local.append(key)
+                    continue
+                try:
+                    serialized = _serialize_session_payload(value)
+                except RuntimeError:
+                    # 主循环并发修改嵌套 dict/list 时退回主循环克隆后重试单条。
+                    retry_keys_local.append(key)
+                    continue
+                digest = _digest_payload(serialized)
+                if known_digests.get(key) != digest:
+                    upserts_local.append((key, serialized, digest))
+            if not is_dirty_mode and live_keys is not None:
+                for stale_key in known_digests:
+                    if stale_key not in live_keys:
+                        deletes_local.append(stale_key)
+            return upserts_local, deletes_local, retry_keys_local
+
+        def _commit_sync(
+            upserts_to_write: list[tuple[str, str, bytes]],
+            deletes_to_write: list[str],
+        ) -> None:
             now = time.time()
-            with closing(_open_sqlite(db_path)) as conn:
-                with conn:
-                    if upserts:
-                        conn.executemany(
-                            "INSERT OR REPLACE INTO sessions(session_id, payload, updated_at) "
-                            "VALUES (?, ?, ?)",
-                            [(sid, payload, now) for sid, payload, _ in upserts],
-                        )
-                    if deletes:
-                        conn.executemany(
-                            "DELETE FROM sessions WHERE session_id = ?",
-                            [(sid,) for sid in deletes],
-                        )
+            with self._conn_lock:
+                conn = self._get_conn_locked(db_path)
+                try:
+                    with conn:
+                        if upserts_to_write:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO sessions(session_id, payload, updated_at) "
+                                "VALUES (?, ?, ?)",
+                                [
+                                    (sid, payload, now)
+                                    for sid, payload, _ in upserts_to_write
+                                ],
+                            )
+                        if deletes_to_write:
+                            conn.executemany(
+                                "DELETE FROM sessions WHERE session_id = ?",
+                                [(sid,) for sid in deletes_to_write],
+                            )
+                except sqlite3.Error:
+                    self._close_conn_locked()
+                    raise
 
         try:
-            await asyncio.to_thread(_commit_changes)
+            upserts, deletes, retry_keys = await asyncio.to_thread(
+                _serialize_batch, snapshot_items
+            )
+            if retry_keys:
+                cloned_items: list[tuple[str, Any]] = []
+                for key in retry_keys:
+                    val = session_data.get(key, _MISSING)
+                    cloned_items.append(
+                        (key, _MISSING if val is _MISSING else _clone_json_value(val))
+                    )
+                for key, cloned_val in cloned_items:
+                    if cloned_val is _MISSING:
+                        if key in known_digests:
+                            deletes.append(key)
+                        continue
+                    serialized = await asyncio.to_thread(
+                        _serialize_session_payload, cloned_val
+                    )
+                    digest = _digest_payload(serialized)
+                    if known_digests.get(key) != digest:
+                        upserts.append((key, serialized, digest))
+
+            if (
+                not upserts
+                and not deletes
+                and already_initialized
+                and db_path.exists()
+            ):
+                return True
+
+            await asyncio.to_thread(_commit_sync, upserts, deletes)
             for sid, _, digest in upserts:
                 self._persisted_digests[sid] = digest
             for sid in deletes:
@@ -266,9 +370,10 @@ class SessionStore:
             return False
 
     def clear_cache(self) -> None:
-        """卸载时清空内存摘要缓存。"""
+        """卸载时清空内存摘要缓存并关闭持久 SQLite 连接。"""
         self._persisted_digests.clear()
         self._db_initialized = False
+        self.close()
 
     # ------------------------------------------------------------------
     # 合并与规范化（保留旧逻辑以兼容历史数据）

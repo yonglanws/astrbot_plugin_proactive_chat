@@ -24,8 +24,8 @@ DEFAULT_SAVE_DEBOUNCE_SECONDS = 8.0
 # 未启用且长期无活动的会话默认保留天数（0 表示不清理）。
 DEFAULT_STALE_SESSION_DAYS = 30
 # attachments/ 目录默认保留天数与最大总容量（MiB），0 表示关闭对应限制。
-DEFAULT_ATTACHMENT_RETENTION_DAYS = 30
-DEFAULT_ATTACHMENT_MAX_TOTAL_MB = 2048
+DEFAULT_ATTACHMENT_RETENTION_DAYS = 7
+DEFAULT_ATTACHMENT_MAX_TOTAL_MB = 256
 
 # 同一数据目录下仍有待写数据的 StorageService。
 # 热重载会在同一进程内创建新实例；加载前必须先把旧实例的脏数据落盘，

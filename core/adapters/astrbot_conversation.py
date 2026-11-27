@@ -141,6 +141,26 @@ async def add_assistant_message(
     assistant_msg_dict = assistant_msg_obj.model_dump()
 
     db = getattr(conversation_manager, "db", None)
+    conv_store = getattr(db, "conversation_store", None)
+    append_events = getattr(conv_store, "append", None)
+    if callable(append_events):
+        try:
+            async with _get_conv_lock(conv_id):
+                await append_events(
+                    conv_id,
+                    [
+                        {
+                            "type": "message.appended",
+                            "payload": {"message": assistant_msg_dict},
+                        }
+                    ],
+                )
+            return
+        except TypeError as exc:
+            logger.debug(
+                f"[主动消息] conversation_store.append 签名不兼容，回退 update_conversation: {exc}"
+            )
+
     get_conversation = getattr(db, "get_conversation_by_id", None)
     update_conversation = getattr(db, "update_conversation", None)
     if callable(get_conversation) and callable(update_conversation):

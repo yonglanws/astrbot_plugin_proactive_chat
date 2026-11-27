@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,8 @@ class NotificationCenter:
         # 防止并发的远端同步。
         self._sync_in_progress = False
         self._sync_state_lock = asyncio.Lock()
+        # 复用的异步 HTTP 会话（统一超时，在 close()/stop() 中释放）。
+        self._http_session: aiohttp.ClientSession | None = None
         # 内存缓存结构：last_sync_at 时间戳、items 通知列表、read_map 已读映射。
         self._cache: dict[str, Any] = {
             "last_sync_at": None,
@@ -98,7 +102,9 @@ class NotificationCenter:
             return
 
         try:
-            content = self.cache_file.read_text(encoding="utf-8")
+            content = await asyncio.to_thread(
+                self.cache_file.read_text, encoding="utf-8"
+            )
             payload = json.loads(content)
             if not isinstance(payload, dict):
                 raise ValueError("通知缓存文件格式无效")
@@ -126,11 +132,28 @@ class NotificationCenter:
 
     async def _save_cache_locked(self) -> None:
         try:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
             content = json.dumps(self._cache, indent=2, ensure_ascii=False)
-            self.cache_file.write_text(content, encoding="utf-8")
+            await asyncio.to_thread(self._write_cache_atomic_sync, content)
         except Exception as e:
             logger.warning(f"[主动消息] 保存通知缓存失败喵: {e}")
+
+    def _write_cache_atomic_sync(self, content: str) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.cache_file.with_name(
+            f".{self.cache_file.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.cache_file)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _normalize_item(self, raw: Any) -> dict[str, Any] | None:
         """把远端返回的单条通知规范化；字段缺失或非法时返回 None 丢弃。"""
@@ -192,6 +215,21 @@ class NotificationCenter:
             reverse=True,
         )
 
+    async def _get_http_session(self) -> aiohttp.ClientSession:
+        """懒加载并复用通知拉取专用的异步 HTTP 会话。"""
+        if self._http_session is None or self._http_session.closed:
+            self._http_session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=10)
+            )
+        return self._http_session
+
+    async def close(self) -> None:
+        """关闭复用的异步 HTTP 会话（幂等）。"""
+        session = self._http_session
+        self._http_session = None
+        if session is not None and not session.closed:
+            await session.close()
+
     async def _fetch_remote_items(self) -> list[dict[str, Any]]:
         """拉取远端通知并过滤出有效且启用中的条目（纯异步 HTTP，取消时不滞留线程池线程）。"""
         url = await self._build_remote_url()
@@ -211,12 +249,11 @@ class NotificationCenter:
         }
 
         try:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, headers=headers) as response:
-                    if response.status >= 400:
-                        raise RuntimeError(f"通知接口请求失败，HTTP {response.status}")
-                    body = await response.text(encoding="utf-8")
+            session = await self._get_http_session()
+            async with session.get(url, headers=headers) as response:
+                if response.status >= 400:
+                    raise RuntimeError(f"通知接口请求失败，HTTP {response.status}")
+                body = await response.text(encoding="utf-8")
             payload = json.loads(body)
             if not isinstance(payload, list):
                 raise ValueError("通知接口返回体不是数组")
@@ -379,13 +416,16 @@ class NotificationCenter:
         logger.info("[主动消息] 通知系统已启动喵。")
 
     async def stop(self) -> None:
-        """停止轮询任务并保存缓存。"""
-        if self._poll_task:
-            self._poll_task.cancel()
-            try:
-                await self._poll_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._poll_task = None
-        await self.save_cache()
+        """停止轮询任务、关闭 HTTP 会话并保存缓存。"""
+        try:
+            if self._poll_task:
+                self._poll_task.cancel()
+                try:
+                    await self._poll_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                self._poll_task = None
+            await self.save_cache()
+        finally:
+            await self.close()
         logger.info("[主动消息] 通知系统已停止喵。")

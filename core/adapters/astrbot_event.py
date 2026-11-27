@@ -16,8 +16,18 @@ from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform import PlatformStatus
 
+from ..domain.delivery_report import (
+    is_media_download_error,
+    is_non_retryable_platform_error,
+)
 from ..domain.session_key import SessionKey, is_group_type
 from .astrbot_platform import resolve_platform_instance
+
+try:  # pragma: no cover - 取决于 AstrBot 版本
+    from astrbot.core.message.components import Plain, Record
+except ImportError:  # pragma: no cover
+    Plain = None  # type: ignore[assignment]
+    Record = None  # type: ignore[assignment]
 
 try:  # pragma: no cover - 取决于 AstrBot 版本
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -307,36 +317,78 @@ class ProactiveMessageEvent(_EventBase):  # type: ignore[misc, valid-type]
         self.proactive_sent_chains.append(message)
 
         sent = False
+        attempted_platform_send = False
+        sent_chain = message
         self.proactive_last_error = ""
         platform = self._resolve_platform()
-        # 平台实例可用且运行中时优先直发。
+        # 平台实例可用且运行中时优先直发；平台直发已执行失败时不再经核心 API
+        # 重复发送同一消息（核心 API 内部仍路由至同一平台实例，导致 2x 重试风暴）。
         if platform is not None and platform.status == PlatformStatus.RUNNING:
-            if MessageSession is None:  # pragma: no cover - 极旧版本
-                sent = await self._send_via_core_api(message)
-            else:
+            if MessageSession is not None:
+                attempted_platform_send = True
+                session_obj = MessageSession(
+                    platform_name=platform.meta().id,
+                    message_type=MessageType.FRIEND_MESSAGE,
+                    session_id=self._proactive_target_id,
+                )
                 try:
-                    session_obj = MessageSession(
-                        platform_name=platform.meta().id,
-                        message_type=MessageType.FRIEND_MESSAGE,
-                        session_id=self._proactive_target_id,
-                    )
                     await platform.send_by_session(session_obj, message)
                     sent = True
                 except Exception as e:
-                    self.proactive_last_error = str(e)
-                    logger.error(f"[主动消息] 平台发送失败喵，尝试核心 API 兜底: {e}")
+                    err_str = str(e)
+                    self.proactive_last_error = err_str
+                    logger.error(f"[主动消息] 平台发送失败喵: {e}")
+                    # QQ 官方语音富媒体下载失败（40093007）：若消息链同时包含文本，
+                    # 降级为纯文本重试一次；若为纯语音链则直接交由调用方文本兜底。
+                    if (
+                        is_media_download_error(err_str)
+                        and Record is not None
+                        and Plain is not None
+                    ):
+                        raw_comps = getattr(message, "chain", None)
+                        comps = (
+                            list(raw_comps)
+                            if raw_comps is not None
+                            else (list(message) if isinstance(message, (list, tuple)) else [])
+                        )
+                        if any(isinstance(c, Record) for c in comps):
+                            plain_only = [
+                                c for c in comps if not isinstance(c, Record)
+                            ]
+                            if any(isinstance(c, Plain) for c in plain_only):
+                                try:
+                                    downgraded = MessageChain(plain_only)
+                                    await platform.send_by_session(
+                                        session_obj, downgraded
+                                    )
+                                    sent = True
+                                    sent_chain = downgraded
+                                    logger.info(
+                                        "[主动消息] 富媒体下载失败，已自动降级为纯文本送达喵。"
+                                    )
+                                except Exception as retry_err:
+                                    self.proactive_last_error = str(retry_err)
+                                    logger.error(
+                                        f"[主动消息] 富媒体降级纯文本仍失败喵: {retry_err}"
+                                    )
+                    elif is_non_retryable_platform_error(err_str):
+                        # 永久性平台拒绝错误（40054004/40034105/40034128 等）：
+                        # 明确中止，严禁再经核心 API 触发二次发送风暴。
+                        logger.warning(
+                            f"[主动消息] 命中不可重试平台错误，跳过二次发送喵: {err_str}"
+                        )
 
-        if not sent:
+        if not sent and not attempted_platform_send:
             sent = await self._send_via_core_api(message)
 
         if not sent:
             self.proactive_send_failed = True
-            logger.error("[主动消息] 事件发送失败喵：平台与核心 API 均未能送达。")
+            logger.error("[主动消息] 事件发送失败喵：消息未能送达。")
             return False
 
         self.proactive_last_error = ""
         self._has_send_oper = True
-        await self._persist_sent_chain(message)
+        await self._persist_sent_chain(sent_chain)
         return True
 
     async def _send_via_core_api(self, message: MessageChain) -> bool:

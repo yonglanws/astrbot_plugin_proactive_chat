@@ -14,7 +14,22 @@ _PERMANENT_DELIVERY_ERROR_RE = re.compile(
     r"账号已注销|用户不存在|不存在该用户|"
     r"no\s+friend\s+relation|not\s+(?:a\s+)?friend|permission\s+denied|"
     r"forbidden|blocked\s+by\s+user|user\s+not\s+found|"
-    r"retcode\s*[:=]\s*1200|errcode\s*[:=]\s*(?:11292|11253))",
+    r"retcode\s*[:=]\s*1200|errcode\s*[:=]\s*(?:11292|11253)|"
+    r"\b(?:40054004|40034105)\b)",
+    re.IGNORECASE,
+)
+
+# QQ 官方接口富媒体下载/转码失败（如 .silk 语音上传下载超时 40093007）：
+# 不应经核心 API 重复发送同条失败语音，可降级为纯文本。
+_MEDIA_DOWNLOAD_ERROR_RE = re.compile(
+    r"(?:\b40093007\b|富媒体文件下载失败)",
+    re.IGNORECASE,
+)
+
+# 平台已明确拒绝的非重试类错误（永久性错误、富媒体下载失败、主动消息配额/窗口拒收）：
+# 在平台直发失败后不再经核心 API 二次重试，避免 2x 重试风暴。
+_NON_RETRYABLE_PLATFORM_ERROR_RE = re.compile(
+    r"(?:\b(?:40093007|40054004|40034105|40034128)\b|富媒体文件下载失败)",
     re.IGNORECASE,
 )
 
@@ -25,6 +40,24 @@ def is_permanent_delivery_error(error_message: str) -> bool:
     if not text:
         return False
     return bool(_PERMANENT_DELIVERY_ERROR_RE.search(text))
+
+
+def is_media_download_error(error_message: str) -> bool:
+    """判断投递异常是否属于富媒体文件下载失败（如 QQ 官方 40093007）。"""
+    text = str(error_message or "").strip()
+    if not text:
+        return False
+    return bool(_MEDIA_DOWNLOAD_ERROR_RE.search(text))
+
+
+def is_non_retryable_platform_error(error_message: str) -> bool:
+    """判断平台直发错误是否不应再回退核心 API 重复发送。"""
+    text = str(error_message or "").strip()
+    if not text:
+        return False
+    return is_permanent_delivery_error(text) or bool(
+        _NON_RETRYABLE_PLATFORM_ERROR_RE.search(text)
+    )
 
 
 @dataclass

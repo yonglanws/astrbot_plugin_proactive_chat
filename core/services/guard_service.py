@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
 import re
 from typing import Any, Mapping
 
@@ -48,6 +49,11 @@ _CLICHE_CARE_RE = re.compile(
 _LEADING_ELLIPSIS_RE = re.compile(
     r"^\s*(?:…{1,}|\.{3,})(?=$|\s|[,，。！？!?])"
 )
+
+
+@lru_cache(maxsize=64)
+def _compile_custom_blocked_re(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.IGNORECASE)
 
 _CANNED_OPENER_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -218,7 +224,7 @@ class GuardService:
         blocked_patterns = str(settings.blocked_patterns or "").strip()
         if blocked_patterns:
             try:
-                custom = re.compile(blocked_patterns, re.IGNORECASE)
+                custom = _compile_custom_blocked_re(blocked_patterns)
                 if custom.search(content):
                     reasons.append("custom_blocked")
             except re.error as e:

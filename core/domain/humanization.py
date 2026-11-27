@@ -318,6 +318,16 @@ class ConversationMemorySettings:
         )
 
 
+def _as_provider_ids(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        items = [str(part or "").strip() for part in value]
+    else:
+        return ()
+    return tuple(dict.fromkeys(item for item in items if item))
+
+
 @dataclass(frozen=True)
 class GenerationSettings:
     """多阶段生成：planner / writer / critic。"""
@@ -328,6 +338,8 @@ class GenerationSettings:
     critic_timeout_seconds: float = 10.0
     planner_provider_id: str = ""
     critic_provider_id: str = ""
+    planner_fallback_provider_ids: tuple[str, ...] = ()
+    critic_fallback_provider_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> GenerationSettings:
@@ -347,6 +359,12 @@ class GenerationSettings:
             critic_provider_id=str(
                 raw.get("critic_provider_id") or ""
             ).strip(),
+            planner_fallback_provider_ids=_as_provider_ids(
+                raw.get("planner_fallback_provider_ids")
+            ),
+            critic_fallback_provider_ids=_as_provider_ids(
+                raw.get("critic_fallback_provider_ids")
+            ),
         )
 
 

@@ -501,6 +501,14 @@ class LifecycleService:
                 except Exception:
                     pass
         finally:
+            if plugin.notification_center:
+                close_notif = getattr(plugin.notification_center, "close", None)
+                if callable(close_notif):
+                    try:
+                        await close_notif()
+                    except Exception as e:
+                        logger.debug(f"[主动消息] 通知中心 HTTP 会话关闭失败喵: {e}")
+
             if plugin.telemetry:
                 try:
                     await plugin.telemetry.close()
