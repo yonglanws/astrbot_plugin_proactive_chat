@@ -795,6 +795,73 @@
                 "type": "bool",
                 "default": true,
                 "hint": "会额外调用一次轻量 LLM；关闭后命中即放弃本轮。"
+              },
+              "block_formula": {
+                "description": "🧱 拦截八股句式",
+                "type": "bool",
+                "default": true,
+                "hint": "拦截「回忆对方开场」「自述后问对方在干嘛」「催吃饭睡觉」这类固定句式，以及时间窗内重复的同款句式。"
+              },
+              "block_recall_question": {
+                "description": "🚫 硬拦「想起你…+反问」",
+                "type": "bool",
+                "default": true,
+                "hint": "用户点名的八股：突然想起你/你之前说… 加上反问。开启后命中即放弃本轮。"
+              },
+              "formula_window_hours": {
+                "description": "🕒 同款句式冷却窗（小时）",
+                "type": "float",
+                "default": 12.0,
+                "hint": "在这个时间窗内已经发过同款句式的主动消息，本轮再写同款会被拦截。0 表示关闭。",
+                "slider": {
+                  "min": 0,
+                  "max": 72,
+                  "step": 1
+                }
+              },
+              "formula_cooldown_minutes": {
+                "description": "❄️ 命中八股后的冷却（分钟）",
+                "type": "int",
+                "default": 240,
+                "hint": "本轮因八股/重复被拦后，至少隔这么久才会再发下一条主动消息。",
+                "slider": {
+                  "min": 0,
+                  "max": 1440,
+                  "step": 15
+                }
+              },
+              "formula_max_consecutive_blocks": {
+                "description": "🛟 连续八股拦截上限",
+                "type": "int",
+                "default": 2,
+                "hint": "连续这么多次因为八股被拦后，下一轮放行一次，避免会话彻底收不到主动消息。0 表示永不放行。",
+                "slider": {
+                  "min": 0,
+                  "max": 10,
+                  "step": 1
+                }
+              },
+              "shape_similarity": {
+                "description": "📐 句式骨架相似度阈值",
+                "type": "float",
+                "default": 0.85,
+                "hint": "抹掉具体名词后比较句式；越高越宽松。用于兜底拦截「换了内容但句式一模一样」。",
+                "slider": {
+                  "min": 0.5,
+                  "max": 1,
+                  "step": 0.01
+                }
+              },
+              "shape_recent_count": {
+                "description": "📚 骨架对比最近条数",
+                "type": "int",
+                "default": 4,
+                "hint": "与最近多少条主动消息比较句式骨架。",
+                "slider": {
+                  "min": 1,
+                  "max": 12,
+                  "step": 1
+                }
               }
             }
           },
@@ -1111,6 +1178,106 @@
                 "type": "list",
                 "default": [],
                 "hint": "critic 主 Provider 报错/超时时依次尝试的备用 Provider ID。"
+              }
+            }
+          },
+          "topic_pool_settings": {
+            "description": "🎲 话题角度池",
+            "type": "object",
+            "hint": "每轮随机抽几个切入角度注入提示词，会话级记录已用角度，避免主动消息永远回到同一句式。",
+            "items": {
+              "enable": {
+                "description": "✅ 启用话题角度池",
+                "type": "bool",
+                "default": true
+              },
+              "candidate_count": {
+                "description": "🎯 每轮候选角度数",
+                "type": "int",
+                "default": 3,
+                "hint": "每轮从角度池里抽几个候选给模型挑。",
+                "slider": {
+                  "min": 1,
+                  "max": 8,
+                  "step": 1
+                }
+              },
+              "cooldown_hours": {
+                "description": "🕒 同一角度冷却（小时）",
+                "type": "float",
+                "default": 12.0,
+                "hint": "一个角度用过后，冷却期内不再作为候选。",
+                "slider": {
+                  "min": 0,
+                  "max": 168,
+                  "step": 1
+                }
+              },
+              "custom_topics": {
+                "description": "✍️ 自定义角度（每行一条）",
+                "type": "text",
+                "default": "",
+                "hint": "可选。每行一条，支持「角度名｜提示」或只写角度名；自定义角度优先于内置角度。"
+              }
+            }
+          },
+          "pacing_settings": {
+            "description": "🐢 节奏控制（降频）",
+            "type": "object",
+            "hint": "和作息节律同时生效，取更严格的一侧：控制两次主动消息的最小间隔、每日上限、连续未回应时的退避。",
+            "items": {
+              "enable": {
+                "description": "✅ 启用节奏控制",
+                "type": "bool",
+                "default": true
+              },
+              "min_gap_minutes": {
+                "description": "⏱️ 两次主动消息最小间隔（分钟）",
+                "type": "int",
+                "default": 90,
+                "hint": "比作息里的最小间隔更严格时以这里为准。",
+                "slider": {
+                  "min": 0,
+                  "max": 1440,
+                  "step": 5
+                }
+              },
+              "daily_limit": {
+                "description": "📅 单会话每日上限",
+                "type": "int",
+                "default": 4,
+                "hint": "0 表示不限制。",
+                "slider": {
+                  "min": 0,
+                  "max": 24,
+                  "step": 1
+                }
+              },
+              "no_reply_backoff_enabled": {
+                "description": "📉 连续未回应时拉长间隔",
+                "type": "bool",
+                "default": true
+              },
+              "no_reply_backoff_factor": {
+                "description": "📉 退避倍数",
+                "type": "float",
+                "default": 1.5,
+                "hint": "每多一条未获回应的主动消息，下一次间隔乘以这个倍数。",
+                "slider": {
+                  "min": 1,
+                  "max": 3,
+                  "step": 0.1
+                }
+              },
+              "no_reply_backoff_max": {
+                "description": "📉 退避倍数上限",
+                "type": "float",
+                "default": 3.0,
+                "slider": {
+                  "min": 1,
+                  "max": 10,
+                  "step": 0.5
+                }
               }
             }
           }

@@ -450,6 +450,9 @@ class SessionStore:
             "paused_unanswered_count",
             "paused_threshold",
             "last_topic_judge",
+            "topic_pool",
+            "pacing",
+            "proactive_formula_history",
         ]:
             if key not in incoming:
                 continue
@@ -662,6 +665,33 @@ class SessionStore:
                     base_texts
                 ):
                     merged["last_proactive_texts"] = incoming_texts
+                continue
+
+            # 带时间戳的句式历史同样保留更长的一份。
+            if key == "proactive_formula_history":
+                base_history = merged.get("proactive_formula_history")
+                incoming_history = incoming.get("proactive_formula_history")
+                if not isinstance(base_history, list):
+                    merged["proactive_formula_history"] = incoming_history
+                elif isinstance(incoming_history, list) and len(
+                    incoming_history
+                ) >= len(base_history):
+                    merged["proactive_formula_history"] = incoming_history
+                continue
+
+            # 话题池 / 节奏状态按 updated_at 取较新的一侧。
+            if key in {"topic_pool", "pacing"}:
+                base_state = merged.get(key)
+                incoming_state = incoming.get(key)
+                if not isinstance(base_state, dict):
+                    merged[key] = incoming_state
+                    continue
+                if not isinstance(incoming_state, dict):
+                    continue
+                if float(incoming_state.get("updated_at", 0) or 0) >= float(
+                    base_state.get("updated_at", 0) or 0
+                ):
+                    merged[key] = incoming_state
                 continue
 
             if key == "last_reply_quality":

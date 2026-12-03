@@ -216,6 +216,46 @@ qq_official:FriendMessage:0A1B2C3D4E5F60718293A4B5C6D7E8F9
 | `max_consecutive_questions` | int | `2` | 连续提问上限 |
 | `blocked_patterns` | text | `""` | 自定义禁用正则 |
 | `rewrite_on_fail` | bool | `true` | 命中后是否调用一次轻量 LLM 改写 |
+| `block_formula` | bool | `true` | 启用八股句式拦截（见下文「八股句式」） |
+| `block_recall_question` | bool | `true` | 硬拦「想起你/你之前说… + 反问」 |
+| `formula_window_hours` | float | `12` | 同一句式族的冷却窗；窗口内发过同款即拦 |
+| `formula_cooldown_minutes` | int | `240` | 命中八股/重复后的冷却时长 |
+| `formula_max_consecutive_blocks` | int | `2` | 连续被拦达到该次数后放行一次（防饿死），`0` 表示永不放行 |
+| `shape_similarity` | float | `0.85` | 句式骨架相似度阈值（兜底） |
+| `shape_recent_count` | int | `4` | 与最近多少条主动消息比较句式骨架 |
+
+##### 八股句式（`core/domain/formula.py`）
+
+主动消息最常见的固定骨架按「句式族」判定，而不是按字面相似度（内容词每次都换，字面相似度拦不住）：
+
+| 句式族 | 形态 | 处理 |
+| --- | --- | --- |
+| `recall` | 「突然想起你…」「你之前说…」「昨晚那位…」 | 带反问/查岗时**硬拦**；否则参与窗口内重复拦截 |
+| `checkin` | 「我刚做完 X，你那边在干嘛」 | 窗口内重复即拦 |
+| `care` | 催喝水/吃饭/睡觉/穿暖 | 窗口内重复即拦 |
+| `greeting_q` | 问候语开头 + 反问 | 窗口内重复即拦 |
+
+「只讲自己」和「只问一个具体问题」属于健康形态，不参与重复拦截。
+
+#### `topic_pool_settings`
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `enable` | bool | `true` | 启用话题角度池 |
+| `candidate_count` | int | `3` | 每轮抽几个候选角度注入提示词 |
+| `cooldown_hours` | float | `12` | 同一角度用过后多久不再作为候选 |
+| `custom_topics` | text | `""` | 自定义角度，每行一条，支持「角度名｜提示」 |
+
+#### `pacing_settings`
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `enable` | bool | `true` | 启用节奏控制 |
+| `min_gap_minutes` | int | `90` | 两次主动消息最小间隔（与作息取更严格一侧） |
+| `daily_limit` | int | `4` | 单会话每日上限，`0` 不限制 |
+| `no_reply_backoff_enabled` | bool | `true` | 连续未获回应时拉长间隔 |
+| `no_reply_backoff_factor` | float | `1.5` | 每多一条未回应，间隔乘以该倍数 |
+| `no_reply_backoff_max` | float | `3.0` | 退避倍数上限 |
 
 #### `delivery_plan_settings`
 

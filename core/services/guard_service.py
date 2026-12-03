@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from functools import lru_cache
 import re
 from typing import Any, Mapping
@@ -18,6 +19,13 @@ from typing import Any, Mapping
 from astrbot.api import logger
 
 from ..adapters.astrbot_provider import build_provider_request, invoke_provider
+from ..domain.formula import (
+    FORMULA_LABELS,
+    formula_families_in_order,
+    is_recall_question,
+    repeated_families,
+    skeleton_similarity,
+)
 from ..domain.humanization import (
     GuardSettings,
     build_delivery_plan,
@@ -26,7 +34,12 @@ from ..domain.humanization import (
 )
 
 LAST_PROACTIVE_TEXTS_KEY = "last_proactive_texts"
+FORMULA_HISTORY_KEY = "proactive_formula_history"
+FORMULA_BLOCK_STREAK_KEY = "formula_block_streak"
 MAX_RECENT_TEXTS = 12
+MAX_FORMULA_HISTORY = 12
+# 命中八股/重复后，本次主动消息至少隔这么久再发（秒）。
+DEFAULT_BLOCK_COOLDOWN_SECONDS = 900
 
 _BUILTIN_BLOCKED_RE = re.compile(
     r"(作为(一个)?AI|我是(一个)?AI|人工智能助手|语言模型|"
@@ -162,6 +175,62 @@ class GuardService:
         keep = max(1, min(MAX_RECENT_TEXTS, settings.recent_message_count + 4))
         payload[LAST_PROACTIVE_TEXTS_KEY] = values[-keep:]
 
+        # 带时间戳的句式历史：用于「时间窗内不得重复同一句式族」。
+        history = payload.get(FORMULA_HISTORY_KEY)
+        if not isinstance(history, list):
+            history = []
+        history.append(
+            {
+                "text": content[:400],
+                "at": time.time(),
+                "families": formula_families_in_order(content),
+            }
+        )
+        payload[FORMULA_HISTORY_KEY] = history[-MAX_FORMULA_HISTORY:]
+        # 成功发出即清空「连续被拦」计数。
+        payload[FORMULA_BLOCK_STREAK_KEY] = 0
+
+    def formula_block_streak(self, session_id: str) -> int:
+        payload = getattr(self.plugin, "session_data", {}).get(session_id, {})
+        if not isinstance(payload, dict):
+            return 0
+        try:
+            return max(0, int(payload.get(FORMULA_BLOCK_STREAK_KEY, 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def record_formula_block(self, session_id: str) -> int:
+        payload = getattr(self.plugin, "session_data", {}).setdefault(session_id, {})
+        if not isinstance(payload, dict):
+            return 0
+        streak = self.formula_block_streak(session_id) + 1
+        payload[FORMULA_BLOCK_STREAK_KEY] = streak
+        return streak
+
+    def formula_history(self, session_id: str) -> list[tuple[str, float]]:
+        """返回 ``[(文本, 时间戳)]``，按时间从旧到新。"""
+        payload = getattr(self.plugin, "session_data", {}).get(session_id, {})
+        if not isinstance(payload, dict):
+            return []
+        raw = payload.get(FORMULA_HISTORY_KEY)
+        if not isinstance(raw, list):
+            return []
+        result: list[tuple[str, float]] = []
+        for item in raw:
+            if isinstance(item, Mapping):
+                text = str(item.get("text") or "")
+                try:
+                    at = float(item.get("at") or 0)
+                except (TypeError, ValueError):
+                    at = 0.0
+            elif isinstance(item, str):
+                text, at = item, 0.0
+            else:
+                continue
+            if text.strip():
+                result.append((text, at))
+        return result
+
     def _user_replied_since_last_proactive(self, session_id: str) -> bool:
         payload = getattr(self.plugin, "session_data", {}).get(session_id, {})
         if not isinstance(payload, dict):
@@ -182,6 +251,7 @@ class GuardService:
         text: str,
         *,
         settings: GuardSettings | None = None,
+        now: float | None = None,
     ) -> list[str]:
         """返回命中的问题列表；空列表表示通过。"""
         settings = settings or self.get_settings()
@@ -221,6 +291,11 @@ class GuardService:
             if consecutive_questions >= settings.max_consecutive_questions:
                 reasons.append("too_many_questions")
 
+        if settings.block_formula:
+            reasons.extend(
+                self._check_formula(session_id, content, settings, now=now)
+            )
+
         blocked_patterns = str(settings.blocked_patterns or "").strip()
         if blocked_patterns:
             try:
@@ -237,6 +312,58 @@ class GuardService:
             reasons.append("cliche_expression")
         if _LEADING_ELLIPSIS_RE.search(content):
             reasons.append("leading_ellipsis")
+
+        return reasons
+
+    def _check_formula(
+        self,
+        session_id: str,
+        content: str,
+        settings: GuardSettings,
+        *,
+        now: float | None = None,
+    ) -> list[str]:
+        """八股句式检查：硬拦「回忆对方+反问」，并拦截时间窗内重复的句式族。
+
+        安全阀：连续被拦达到 ``formula_max_consecutive_blocks`` 次后放行一次，
+        避免模型一直写八股导致会话彻底收不到主动消息。
+        """
+        max_blocks = int(settings.formula_max_consecutive_blocks)
+        if max_blocks > 0:
+            streak = self.formula_block_streak(session_id)
+            if streak >= max_blocks:
+                logger.info(
+                    f"[主动消息] 已连续 {streak} 次因八股被拦，本轮放行一次喵。"
+                )
+                return []
+
+        reasons: list[str] = []
+        timestamp = float(now if now is not None else time.time())
+
+        if settings.block_recall_question and is_recall_question(content):
+            reasons.append("recall_question_template")
+
+        window_seconds = max(0.0, float(settings.formula_window_hours)) * 3600.0
+        if window_seconds > 0:
+            history = self.formula_history(session_id)
+            repeated = repeated_families(
+                content, history, now=timestamp, window_seconds=window_seconds
+            )
+            if repeated:
+                labels = "、".join(FORMULA_LABELS.get(item, item) for item in repeated)
+                logger.info(
+                    f"[主动消息] 命中重复句式族（{labels}），"
+                    f"窗口 {settings.formula_window_hours:g} 小时内已发过同款喵。"
+                )
+                reasons.append("repeated_formula")
+
+        if settings.shape_recent_count > 0:
+            for previous, _at in self.formula_history(session_id)[
+                -settings.shape_recent_count :
+            ]:
+                if skeleton_similarity(content, previous) >= settings.shape_similarity:
+                    reasons.append("repeated_shape")
+                    break
 
         return reasons
 
@@ -260,6 +387,7 @@ class GuardService:
                 "text": content,
                 "reasons": [],
                 "rewritten": False,
+                "cooldown_seconds": 0,
                 "guard": {"enabled": False},
             }
 
@@ -270,6 +398,7 @@ class GuardService:
                 "text": content,
                 "reasons": [],
                 "rewritten": False,
+                "cooldown_seconds": 0,
                 "guard": {"enabled": True, "passed": True},
             }
 
@@ -303,6 +432,7 @@ class GuardService:
                     "text": rewritten_text.strip(),
                     "reasons": reasons,
                     "rewritten": True,
+                    "cooldown_seconds": 0,
                     "guard": {
                         "enabled": True,
                         "passed": True,
@@ -312,17 +442,55 @@ class GuardService:
                 }
             reasons = remaining
 
+        if self.is_formula_reason(reasons):
+            streak = self.record_formula_block(session_id)
+            logger.info(
+                f"[主动消息] 八股拦截计数：{streak}（上限 "
+                f"{settings.formula_max_consecutive_blocks}，超过后放行一次）喵。"
+            )
+
         return {
             "allowed": False,
             "text": rewritten_text.strip() if rewritten_text else content,
             "reasons": reasons,
             "rewritten": rewritten_text.strip() != content,
+            "cooldown_seconds": self.block_cooldown_seconds(reasons, settings),
             "guard": {
                 "enabled": True,
                 "passed": False,
                 "reasons": reasons,
             },
         }
+    @staticmethod
+    def block_cooldown_seconds(
+        reasons: list[str], settings: GuardSettings
+    ) -> int:
+        """命中八股/重复时的冷却秒数（其余问题沿用默认短冷却）。"""
+        formula_reasons = {
+            "recall_question_template",
+            "repeated_formula",
+            "repeated_shape",
+            "repeated",
+            "repetitive_opener",
+        }
+        if any(reason in formula_reasons for reason in reasons):
+            return max(
+                DEFAULT_BLOCK_COOLDOWN_SECONDS,
+                int(settings.formula_cooldown_minutes) * 60,
+            )
+        return DEFAULT_BLOCK_COOLDOWN_SECONDS
+
+    @staticmethod
+    def is_formula_reason(reasons: list[str]) -> bool:
+        return any(
+            reason
+            in {
+                "recall_question_template",
+                "repeated_formula",
+                "repeated_shape",
+            }
+            for reason in reasons
+        )
 
     async def _rewrite(
         self,
@@ -353,6 +521,9 @@ class GuardService:
             "cliche_expression": "使用了模板化套话（喝温水/吃热乎的/虚假回忆句式）",
             "leading_ellipsis": "句首出现了孤立省略号",
             "custom_blocked": "命中了禁用表达",
+            "recall_question_template": "用了「想起你/你之前说… + 反问」的回忆八股",
+            "repeated_formula": "和最近几小时发过的主动消息是同一个句式骨架",
+            "repeated_shape": "和最近一条主动消息的句式几乎一模一样",
             "empty": "内容为空",
         }
         reason_text = "、".join(reason_labels.get(item, item) for item in reasons)
@@ -406,6 +577,7 @@ def build_guard_plan_preview(
 
 
 __all__ = [
+    "FORMULA_HISTORY_KEY",
     "LAST_PROACTIVE_TEXTS_KEY",
     "GuardService",
     "build_guard_plan_preview",

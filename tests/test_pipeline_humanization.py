@@ -221,7 +221,7 @@ class FakePlugin:
 class FakeProvider:
     async def text_chat(self, **kwargs):
         return SimpleNamespace(
-            completion_text="刚下班，路过那家店，突然想起你上次说想吃。要不要给你带一份？"
+            completion_text="刚下班，路过那家店，排队的人比上周还多，最后只买到一份盐可颂。"
         )
 
 
@@ -231,7 +231,7 @@ async def _fake_resolve_provider(self, session_id):
 
 async def _fake_invoke_provider(provider, req):
     return SimpleNamespace(
-        completion_text="刚下班，路过那家店，突然想起你上次说想吃。要不要给你带一份？",
+        completion_text="刚下班，路过那家店，排队的人比上周还多，最后只买到一份盐可颂。",
         result_chain=None,
     )
 

@@ -19,6 +19,7 @@ from .plan_feature import PlanFeature
 from .prompt.single_prompt import SinglePromptFeature
 from .record.history_writer import HistoryWriterFeature
 from .review_feature import ReviewFeature
+from .topic_pool_feature import TopicPoolFeature
 
 
 def build_default_features(orchestrator: Any) -> list:
@@ -34,6 +35,7 @@ def build_default_features(orchestrator: Any) -> list:
         GatingFeature(orchestrator),
         IntentFeature(orchestrator),
         ConversationSourceFeature(orchestrator),
+        TopicPoolFeature(orchestrator),
         PlanFeature(orchestrator),
         SinglePromptFeature(orchestrator),
         ReviewFeature(orchestrator),

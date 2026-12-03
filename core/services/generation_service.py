@@ -134,6 +134,11 @@ class PlannerService(GenerationSettingsMixin):
             "只输出 JSON：\n"
             '{"topic": "具体话题/切入细节", "goal": "这次想达到的目的", '
             '"tone": "语气", "avoid": "本轮要避免的事"}\n\n'
+            "规划要求：\n"
+            "- topic 必须是一个具体的新切入角度（优先从「本轮候选话题角度」里挑），"
+            "不要写成「回忆对方之前说过的 X」；\n"
+            "- avoid 里必须写明本轮不要用的句式"
+            "（回忆对方开场 / 自述后问对方在干嘛 / 催吃饭睡觉）。\n\n"
             f"{context_text[:1500]}"
         )
         for idx, provider in enumerate(providers):
@@ -244,6 +249,10 @@ class CriticService(GenerationSettingsMixin):
         prompt = (
             "请审阅下面这条即将主动发给私聊对象的消息。判断它是否自然、"
             "是否符合人格、是否重复/过长/像客服/连续索取回应。\n"
+            "重点检查这些八股句式，命中任意一条都判不通过：\n"
+            "- 「突然想起你…」「你之前说…」「昨晚那位…」+ 反问；\n"
+            "- 「我刚做完 X，你那边在干嘛」这种固定两段式；\n"
+            "- 催对方喝水、吃饭、睡觉、穿暖。\n"
             "只输出 JSON：\n"
             '{"pass": true 或 false, "reason": "一句理由", '
             '"rewrite": "如果不通过，给出一句改写；通过则留空"}\n\n'

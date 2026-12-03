@@ -31,6 +31,7 @@ from .core.services.intensity_service import IntensityService
 from .core.services.lifecycle_service import LifecycleService
 from .core.services.llm_service import LlmService
 from .core.services.memory_bridge import MemoryBridge
+from .core.services.pacing_service import PacingService
 from .core.services.persona_state_service import PersonaStateService
 from .core.services.rhythm_service import RhythmService
 from .core.services.scheduler_service import SchedulerService
@@ -39,6 +40,7 @@ from .core.services.session_control_service import SessionControlService
 from .core.services.session_service import SessionService
 from .core.services.storage_service import StorageService
 from .core.services.topic_judge import TopicJudgeService
+from .core.services.topic_pool_service import TopicPoolService
 from .core.store.override_store import OverrideStore
 from .utils.version_utils import get_plugin_version
 
@@ -86,6 +88,10 @@ class ProactiveChatPlugin(star.Star):
         self.planner_service = PlannerService(self)
         self.critic_service = CriticService(self)
         self.guard_service = GuardService(self)
+        # 话题角度池：每轮随机给候选角度，会话级记录已用角度，避免句式八股。
+        self.topic_pool_service = TopicPoolService(self)
+        # 节奏控制：最小间隔 / 每日上限 / 未回应退避 / 八股冷却。
+        self.pacing_service = PacingService(self)
         # 复用已安装的长期记忆插件（LivingMemory），未安装时自动降级。
         self.memory_bridge = MemoryBridge(self)
         # 连续未回复暂停后，用一次轻量 LLM 判定是否重新开启话题。

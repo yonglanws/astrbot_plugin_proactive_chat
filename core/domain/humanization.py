@@ -167,6 +167,14 @@ class GuardSettings:
     max_consecutive_questions: int = 2
     blocked_patterns: str = ""
     rewrite_on_fail: bool = True
+    # —— 八股句式拦截（见 core/domain/formula.py）——
+    block_formula: bool = True
+    block_recall_question: bool = True
+    formula_window_hours: float = 12.0
+    formula_cooldown_minutes: int = 240
+    formula_max_consecutive_blocks: int = 2
+    shape_similarity: float = 0.85
+    shape_recent_count: int = 4
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> GuardSettings:
@@ -187,6 +195,83 @@ class GuardSettings:
             ),
             blocked_patterns=str(raw.get("blocked_patterns") or ""),
             rewrite_on_fail=_as_bool(raw.get("rewrite_on_fail"), True),
+            block_formula=_as_bool(raw.get("block_formula"), True),
+            block_recall_question=_as_bool(
+                raw.get("block_recall_question"), True
+            ),
+            formula_window_hours=_as_float(
+                raw.get("formula_window_hours"), 12.0, 0.0, 168.0
+            ),
+            formula_cooldown_minutes=_as_int(
+                raw.get("formula_cooldown_minutes"), 240, 0, 1440
+            ),
+            formula_max_consecutive_blocks=_as_int(
+                raw.get("formula_max_consecutive_blocks"), 2, 0, 10
+            ),
+            shape_similarity=_as_float(
+                raw.get("shape_similarity"), 0.85, 0.5, 1.0
+            ),
+            shape_recent_count=_as_int(
+                raw.get("shape_recent_count"), 4, 1, 12
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class TopicPoolSettings:
+    """主动消息话题角度池配置。"""
+
+    enabled: bool = True
+    candidate_count: int = 3
+    cooldown_hours: float = 12.0
+    custom_topics: str = ""
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> TopicPoolSettings:
+        raw = raw if isinstance(raw, Mapping) else {}
+        return cls(
+            enabled=_as_bool(raw.get("enable"), True),
+            candidate_count=_as_int(raw.get("candidate_count"), 3, 1, 8),
+            cooldown_hours=_as_float(
+                raw.get("cooldown_hours"), 12.0, 0.0, 336.0
+            ),
+            custom_topics=str(raw.get("custom_topics") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class PacingSettings:
+    """主动消息节奏（降频）配置。
+
+    独立于 ``rhythm_settings``：作息负责「什么时候对方醒着」，
+    本配置负责「别太频繁」。两者同时生效时取更严格的一侧。
+    """
+
+    enabled: bool = True
+    min_gap_minutes: int = 90
+    daily_limit: int = 4
+    no_reply_backoff_enabled: bool = True
+    no_reply_backoff_factor: float = 1.5
+    no_reply_backoff_max: float = 3.0
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> PacingSettings:
+        raw = raw if isinstance(raw, Mapping) else {}
+        return cls(
+            enabled=_as_bool(raw.get("enable"), True),
+            min_gap_minutes=_as_int(
+                raw.get("min_gap_minutes"), 90, 0, 1440
+            ),
+            daily_limit=_as_int(raw.get("daily_limit"), 4, 0, 48),
+            no_reply_backoff_enabled=_as_bool(
+                raw.get("no_reply_backoff_enabled"), True
+            ),
+            no_reply_backoff_factor=_as_float(
+                raw.get("no_reply_backoff_factor"), 1.5, 1.0, 5.0
+            ),
+            no_reply_backoff_max=_as_float(
+                raw.get("no_reply_backoff_max"), 3.0, 1.0, 10.0
+            ),
         )
 
 
@@ -385,6 +470,8 @@ class HumanizationSettings:
         default_factory=ConversationMemorySettings
     )
     generation: GenerationSettings = field(default_factory=GenerationSettings)
+    topic_pool: TopicPoolSettings = field(default_factory=TopicPoolSettings)
+    pacing: PacingSettings = field(default_factory=PacingSettings)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> HumanizationSettings:
@@ -411,6 +498,10 @@ class HumanizationSettings:
             generation=GenerationSettings.from_dict(
                 _section(raw, "generation_settings")
             ),
+            topic_pool=TopicPoolSettings.from_dict(
+                _section(raw, "topic_pool_settings")
+            ),
+            pacing=PacingSettings.from_dict(_section(raw, "pacing_settings")),
         )
 
 

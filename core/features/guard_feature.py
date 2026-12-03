@@ -67,6 +67,7 @@ class GuardStage(BaseStage):
 
         if not result.get("allowed"):
             reasons = ", ".join(result.get("reasons", [])) or "unknown"
+            cooldown_seconds = int(result.get("cooldown_seconds") or 0)
             logger.info(
                 f"[主动消息] 自然度守卫拦截本次主动消息（{reasons}），"
                 f"已放弃并重新调度喵。"
@@ -80,6 +81,7 @@ class GuardStage(BaseStage):
                             "at": ctx.started_at,
                             "allowed": False,
                             "reasons": result.get("reasons", []),
+                            "cooldown_seconds": cooldown_seconds,
                         }
                         await plugin.storage_service.save_data()
                 else:
@@ -88,11 +90,30 @@ class GuardStage(BaseStage):
                         "at": ctx.started_at,
                         "allowed": False,
                         "reasons": result.get("reasons", []),
+                        "cooldown_seconds": cooldown_seconds,
                     }
                     await plugin.storage_service.save_data()
             except Exception as e:
                 logger.debug(f"[主动消息] 保存自然度守卫结果失败喵: {e}")
-            extra["retry_after_seconds"] = 900
+
+            # 话题池与节奏服务都要知道「这一轮被拦了」：
+            # 下一轮提示词会追加换角度约束，并进入冷却。
+            try:
+                topic_pool = getattr(plugin, "topic_pool_service", None)
+                if topic_pool is not None:
+                    topic_pool.record_blocked(session_id)
+            except Exception as e:
+                logger.debug(f"[主动消息] 记录话题池拦截状态失败喵: {e}")
+            try:
+                pacing = getattr(plugin, "pacing_service", None)
+                if pacing is not None:
+                    pacing.record_blocked(
+                        session_id, cooldown_seconds=cooldown_seconds
+                    )
+            except Exception as e:
+                logger.debug(f"[主动消息] 记录节奏冷却失败喵: {e}")
+
+            extra["retry_after_seconds"] = max(900, cooldown_seconds)
             ctx.abort("guard_blocked")
             return StageResult.RESCHEDULE
 

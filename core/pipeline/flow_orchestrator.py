@@ -483,6 +483,18 @@ class FlowOrchestrator:
                         guard_service.record_sent_text(
                             normalized_session_id, assistant_response
                         )
+                    topic_pool_service = getattr(plugin, "topic_pool_service", None)
+                    if topic_pool_service is not None and (
+                        assistant_response or ""
+                    ).strip():
+                        topic_pool_service.record_sent(
+                            normalized_session_id,
+                            assistant_response,
+                            session_config=session_config,
+                        )
+                    pacing_service = getattr(plugin, "pacing_service", None)
+                    if pacing_service is not None:
+                        pacing_service.record_sent(normalized_session_id)
                 except Exception as e:
                     logger.debug(f"[主动消息] 记录拟人化状态失败喵: {e}")
 

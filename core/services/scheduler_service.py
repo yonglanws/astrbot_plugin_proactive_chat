@@ -459,8 +459,49 @@ class SchedulerService:
         else:
             random_interval = random.randint(min_interval, max_interval)
 
+        # 节奏控制：连续未获回应时放大间隔（不改动强度服务自身的区间口径）。
+        pacing_service = getattr(plugin, "pacing_service", None)
+        if (
+            pacing_service is not None
+            and session_id is not None
+            and forced_interval_seconds is None
+        ):
+            try:
+                session_config = plugin.config_service.get_session_config(session_id)
+                multiplier = float(
+                    pacing_service.interval_multiplier(session_id, session_config)
+                )
+                if multiplier > 1.01:
+                    random_interval = int(random_interval * multiplier)
+                    max_interval = max(max_interval, random_interval)
+                    logger.info(
+                        f"[主动消息] 连续未获回应，下一次间隔放大 {multiplier:.2f} 倍喵。"
+                    )
+            except Exception as e:
+                logger.debug(f"[主动消息] 计算节奏退避失败喵: {e}")
+
         scheduled_at = time.time()
         next_trigger_time = scheduled_at + random_interval
+
+        # 节奏控制：最小间隔 / 每日上限 / 八股冷却给出的最早可发送时间。
+        if pacing_service is not None and session_id is not None:
+            try:
+                session_config = plugin.config_service.get_session_config(session_id)
+                earliest = float(
+                    pacing_service.earliest_next_at(
+                        session_id, now=scheduled_at, session_config=session_config
+                    )
+                    or 0
+                )
+                if earliest > next_trigger_time + 1:
+                    next_trigger_time = earliest
+                    random_interval = max(60, int(next_trigger_time - scheduled_at))
+                    logger.info(
+                        "[主动消息] 节奏控制把下一次触发推迟到 "
+                        f"{datetime.fromtimestamp(next_trigger_time, tz=plugin.timezone).strftime('%m-%d %H:%M')} 喵。"
+                    )
+            except Exception as e:
+                logger.debug(f"[主动消息] 应用节奏最早发送时间失败喵: {e}")
 
         # 作息节律：把候选时间推进到对方通常活跃的窗口，并遵守每日预算
         # 与最小间隔。手动触发不会走到这里（由 API 直接放行）。

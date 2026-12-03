@@ -263,6 +263,9 @@ def format_open_loops(loops: Iterable[Mapping[str, Any]], *, now: float) -> str:
         "<topic_ledger>\n"
         "以下是你和对方最近还没有闭环的话题。可以自然跟进其中一条，"
         "但不要逐条追问，也不要表现得像在核对清单：\n"
+        "- 跟进时直接说事情本身或你这边的新进展，"
+        "不要用「突然想起你…」「你之前说…」「昨晚那位…」这类回忆句式开场；\n"
+        "- 不要写成「我刚做完 X，你那边在干嘛」这种固定两段式。\n"
         + "\n".join(lines[:5])
         + "\n</topic_ledger>"
     )

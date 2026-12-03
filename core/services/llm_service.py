@@ -28,6 +28,11 @@ DEFAULT_PROACTIVE_PROMPT = (
     "- 如果之前已经有消息没收到回复，保持平常心，语气自然轻巧，不要追问“怎么不回我”，也不要刻意表达委屈或粘人；对方可能只是在忙。\n"
     "- 如果上面最近还留着没聊完的话头，就顺着那个细节自然接下去；如果话题已经收尾，可以随口分享一点此刻的生活小事、轻声关心近况，或聊一个轻松的新话题。\n"
     "- 像平时在聊天软件里发消息一样说话：保持你自己的性格和口癖，简短口语化，一次说一件事就好；不必每句话都带问号，也不要像客服一样总结或寒暄。\n\n"
+    "句式红线（违反就等于没发）：\n"
+    "- 不要用「突然想起你…」「你之前说…」「昨晚那位…」这类回忆对方的句式开场；\n"
+    "- 不要写成「我刚做完 X，你那边在干嘛」这种固定两段式；\n"
+    "- 不要催对方喝水、吃饭、睡觉、穿暖，也不要问「在干嘛/吃了吗/睡了吗/最近怎么样」；\n"
+    "- 最多一个问句；把注意力放在你自己此刻的具体小事上。\n\n"
     "直接说出你要发给对方的消息正文。"
 )
 
@@ -178,6 +183,10 @@ class LlmService:
             if plan_parts:
                 lines.append("- 本轮写作计划：" + "；".join(plan_parts))
 
+        formula_warning = str(humanization.get("formula_warning") or "").strip()
+        if formula_warning:
+            lines.append(f"- {formula_warning}")
+
         return lines
 
     def build_extra_content_parts(
@@ -190,6 +199,7 @@ class LlmService:
         humanization: dict | None = None,
         memory_context: str = "",
         topic_context: str = "",
+        topic_candidates: str = "",
     ) -> list:
         """构建追加在本轮用户消息之后的临时内容块列表。"""
         parts: list = []
@@ -211,6 +221,13 @@ class LlmService:
             )
             if topic_part is not None:
                 parts.append(topic_part)
+
+        if topic_candidates and "{{topic_candidates}}" not in prompt_template:
+            candidates_part = self.plugin.context_service.make_temp_text_part(
+                topic_candidates
+            )
+            if candidates_part is not None:
+                parts.append(candidates_part)
 
         dynamic_text = self.build_dynamic_context_text(
             unanswered_count,
@@ -298,6 +315,7 @@ class LlmService:
         humanization: dict | None = None,
         memory_context: str = "",
         topic_context: str = "",
+        topic_candidates: str = "",
     ) -> tuple[Any | None, str]:
         """统一 LLM 调用入口。
 
@@ -356,6 +374,7 @@ class LlmService:
             "daily_budget": daily_budget,
             "memory_block": memory_context or "",
             "topic_ledger": topic_context or "",
+            "topic_candidates": topic_candidates or "",
         }
         final_user_simulation_prompt = _PLACEHOLDER_RE.sub(
             lambda m: replacements.get(m.group(1), m.group(0)),
@@ -393,6 +412,7 @@ class LlmService:
             humanization=humanization,
             memory_context=memory_context,
             topic_context=topic_context,
+            topic_candidates=topic_candidates,
         )
 
         provider = await self.resolve_chat_provider(session_id)

@@ -187,6 +187,31 @@ class GatingStage(BaseStage):
                     ctx.abort(f"rhythm_{rhythm_reason}")
                     return StageResult.RESCHEDULE
 
+            # 节奏控制：最小间隔 / 每日上限 / 八股冷却。比作息更严格的一侧生效。
+            pacing_service = getattr(plugin, "pacing_service", None)
+            if pacing_service is not None and ctx.trigger is not TriggerSource.MANUAL:
+                try:
+                    pacing_allowed, pacing_reason, pacing_delay = (
+                        pacing_service.can_send_now(
+                            session_id,
+                            now=time.time(),
+                            session_config=session_config,
+                        )
+                    )
+                except Exception as e:
+                    logger.debug(f"[主动消息] 节奏准入检查失败喵，按放行处理: {e}")
+                    pacing_allowed, pacing_reason, pacing_delay = True, "", 0.0
+                if not pacing_allowed:
+                    retry_after = int(max(60, pacing_delay))
+                    ctx.extra["retry_after_seconds"] = retry_after
+                    logger.info(
+                        f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
+                        f"节奏控制未放行（{pacing_reason}），"
+                        f"约 {max(1, retry_after // 60)} 分钟后重试喵。"
+                    )
+                    ctx.abort(pacing_reason)
+                    return StageResult.RESCHEDULE
+
             # 人格精力：低精力时降低本轮主动概率，但手动触发不受影响。
             probability_multiplier = 1.0
             if rhythm_service is not None and ctx.trigger is not TriggerSource.MANUAL:

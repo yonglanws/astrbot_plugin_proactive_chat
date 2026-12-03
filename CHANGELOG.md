@@ -5,6 +5,39 @@
 
 ---
 
+## v2.6.0（未发布）— 主动消息去八股：话题角度池 + 句式族拦截 + 节奏降频
+
+### 新增
+
+- **话题角度池**（`topic_pool_settings` / `core/domain/topic_pool.py` / `core/services/topic_pool_service.py`）：
+  - 内置 16 个与人设无关的切入角度（此刻手头小事、刚看到的细节、自己的进展、小吐槽、新发现、自己在吃的东西、接下来的计划、身体状态、天气环境、在听看玩的细节、身边物件、冒出的念头、开放式问题、纯感叹、想给对方看的东西、自己的一段回忆）；
+  - 每轮按「从未用过 > 冷却期已过（按多久没用加权随机）> 冷却期内（取最久没用）」抽 `candidate_count` 个候选，注入 `<topic_candidates>` 提示词块，由模型结合人设展开；
+  - 发送成功后按关键词/二元组重合度把实际用到的角度记为已用，会话级持久化（`session_data[umo]["topic_pool"]`）；
+  - 支持 `custom_topics` 自定义角度（每行一条，「角度名｜提示」），优先于内置角度。
+- **八股句式拦截**（`core/domain/formula.py` + `guard_settings`）：
+  - 按句式族判定：`recall`（突然想起你/你之前说/昨晚那位…）、`checkin`（我刚做完 X，你那边在干嘛）、`care`（催喝水吃饭睡觉）、`greeting_q`（问候+反问）；
+  - 「回忆对方 + 反问/查岗」硬拦；同一句式族在 `formula_window_hours`（默认 12h）内重复即拦；
+  - 句式骨架相似度（`shape_similarity`）兜底拦截「换了内容但句式一模一样」；
+  - 命中后进入 `formula_cooldown_minutes`（默认 240 分钟）冷却，并在下一轮提示词追加「上一轮因八股被拦，必须换角度」；
+  - 安全阀：连续被拦 `formula_max_consecutive_blocks`（默认 2）次后放行一次，成功发送即清零。
+- **节奏控制**（`pacing_settings` / `core/services/pacing_service.py`）：
+  - 最小间隔（默认 90 分钟）与每日上限（默认 4）在 GATE 阶段硬拦，与作息节律取更严格一侧；
+  - 连续未获回应时下一次间隔按 `no_reply_backoff_factor`（默认 1.5）指数放大，上限 `no_reply_backoff_max`（默认 3.0）；
+  - 守卫拦截后的冷却写入 `cooldown_until`，调度计算时一并遵守。
+
+### 变更
+
+- 默认主动提示词、长期记忆块、话题账本块、planner 与 critic 提示词都加上反八股约束（不要回忆对方开场、不要「自述+你在干嘛」两段式、不催吃饭睡觉、最多一个问句）。
+- 守卫 `review()` 返回 `cooldown_seconds`；`GuardStage` 用它决定重调度间隔，并同步写入话题池与节奏服务。
+- `SessionStore.merge_session_info` 新增 `topic_pool` / `pacing` / `proactive_formula_history` 的合并规则。
+
+### 验证
+
+- 用生产 `session_data.db` 里 762 个会话、4053 条历史主动消息做离线回放：新规则单独拦下 17.7%（其中「回忆对方+反问」432 条、窗口内同款句式 297 条）。
+- 测试从 277 增至 338（新增 `tests/test_formula_guard.py`、`tests/test_topic_pool.py`、`tests/test_pacing.py`、`tests/test_antiformula_pipeline.py`）。
+
+---
+
 ## v2.5.0 — 未回复暂停闭环、拟人化去 AI 味升级与控制台稳定性修复
 
 ### 修复

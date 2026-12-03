@@ -101,6 +101,9 @@ def build_generation_context(ctx: Any) -> str:
     topic_context = str(extra.get("topic_context") or "").strip()
     if topic_context:
         lines.append(f"话题账本：\n{topic_context[:450]}")
+    topic_candidates = str(extra.get("topic_candidates") or "").strip()
+    if topic_candidates:
+        lines.append(f"本轮候选话题角度：\n{topic_candidates[:600]}")
     history = extra.get("history") or []
     recent = []
     for item in list(history)[-4:]:

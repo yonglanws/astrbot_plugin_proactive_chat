@@ -45,6 +45,7 @@ class DeliberateStage(BaseStage):
             humanization=extra.get("humanization"),
             memory_context=extra.get("memory_context", ""),
             topic_context=extra.get("topic_context", ""),
+            topic_candidates=extra.get("topic_candidates", ""),
         )
         if not llm_response:
             # LLM 调用失败或无返回：中止并重调度。
