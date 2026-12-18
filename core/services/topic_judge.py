@@ -260,7 +260,7 @@ class TopicJudgeService:
             try:
                 req = build_provider_request(
                     prompt=prompt,
-                    session_id=session_id,
+                    session_id="",
                     contexts=[],
                     system_prompt=DEFAULT_TOPIC_JUDGE_SYSTEM,
                     extra_parts=[],

@@ -27,12 +27,13 @@ DEFAULT_PROACTIVE_PROMPT = (
     "- 你们最近的交流氛围偏向「{{intensity_tier}}」（之前发出未获回应的消息：{{unanswered_count}} 次）。\n"
     "- 如果之前已经有消息没收到回复，保持平常心，语气自然轻巧，不要追问“怎么不回我”，也不要刻意表达委屈或粘人；对方可能只是在忙。\n"
     "- 如果上面最近还留着没聊完的话头，就顺着那个细节自然接下去；如果话题已经收尾，可以随口分享一点此刻的生活小事、轻声关心近况，或聊一个轻松的新话题。\n"
-    "- 像平时在聊天软件里发消息一样说话：保持你自己的性格和口癖，简短口语化，一次说一件事就好；不必每句话都带问号，也不要像客服一样总结或寒暄。\n\n"
+    "- 像平时在聊天软件里发消息一样说话：保持你自己的性格和口癖，简短口语化，一次说一件事就好；默认用自然的陈述分享或碎碎念收尾，不要为了凑互动在每条结尾硬抛问句。\n\n"
     "句式红线（违反就等于没发）：\n"
     "- 不要用「突然想起你…」「你之前说…」「昨晚那位…」这类回忆对方的句式开场；\n"
-    "- 不要写成「我刚做完 X，你那边在干嘛」这种固定两段式；\n"
+    "- 不要写成「我刚做完 X，你那边在干嘛 / 你觉得呢」这种日常小作文加结尾反问；\n"
+    "- 不要重复你最近发过的主动消息里用过的具体事、细节或意象（比如同样的练琴失误、同一首曲子、同一种天气路况）；\n"
     "- 不要催对方喝水、吃饭、睡觉、穿暖，也不要问「在干嘛/吃了吗/睡了吗/最近怎么样」；\n"
-    "- 最多一个问句；把注意力放在你自己此刻的具体小事上。\n\n"
+    "- 最多一个问句；如果上一条主动消息已经提问或反问过，本轮不要带任何问句或问号，直接说出具体小事后停住。\n\n"
     "直接说出你要发给对方的消息正文。"
 )
 
@@ -186,6 +187,25 @@ class LlmService:
         formula_warning = str(humanization.get("formula_warning") or "").strip()
         if formula_warning:
             lines.append(f"- {formula_warning}")
+
+        if humanization.get("last_proactive_had_question"):
+            lines.append(
+                "- 问句交替要求：你上一条主动消息已经提问/反问过，"
+                "本轮严禁再以问句、反问或问号结尾（包括“你那边呢/在干嘛/…吗”），"
+                "只自然分享眼前的一件小事或感受，说完就停。"
+            )
+        recent_proactive = humanization.get("recent_proactive_texts") or []
+        if recent_proactive:
+            snippets = [
+                str(item).strip()[:60]
+                for item in list(recent_proactive)[-3:]
+                if str(item or "").strip()
+            ]
+            if snippets:
+                lines.append(
+                    "- 最近已发过的主动消息（严禁重复相同事件、具体细节、意象或“碎碎念+反问”结构）："
+                    + " ｜ ".join(snippets)
+                )
 
         return lines
 
@@ -392,6 +412,17 @@ class LlmService:
         if latest_history_ts is not None and "last_history_at" not in humanization:
             humanization = dict(humanization)
             humanization["last_history_at"] = latest_history_ts
+        if (
+            "recent_proactive_texts" not in humanization
+            or "last_proactive_had_question" not in humanization
+        ):
+            from .guard_service import get_recent_proactive_steering
+
+            steering = get_recent_proactive_steering(plugin, session_id)
+            if steering["recent_proactive_texts"] or steering["last_proactive_had_question"]:
+                humanization = dict(humanization)
+                for key, value in steering.items():
+                    humanization.setdefault(key, value)
         # prompt_context 关闭时不追加强度动态上下文；用户在模板里显式写的
         # 占位符仍会正常替换，避免“配置关闭”与“模板要求”互相打架。
         context_intensity_snapshot = intensity_snapshot

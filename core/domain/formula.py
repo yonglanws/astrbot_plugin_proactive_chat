@@ -92,6 +92,7 @@ _CHECKIN_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"(在|正)?(忙|做|干|弄)(什么|啥|嘛|呢|呀)",
         # 「你这会儿是窝在房间里还是出门晃悠了？」
         r"你[^，。！？!?\n]{0,8}(是|在)[^，。！？!?\n]{0,14}(还是|或者)[^，。！？!?\n]{0,8}[?？吗呢]",
+        r"(?:^|[，。！？!?\n])\s*你觉得呢[呀啊嘛呢]?\s*[?？]?",
     )
 )
 
@@ -280,6 +281,81 @@ def repeated_families(
     return [family for family in FORMULA_FAMILIES if family in current and family in seen]
 
 
+_MOTIF_FILLER_WORDS: tuple[str, ...] = tuple(
+    sorted(
+        set(_STRUCTURAL_WORDS)
+        | {
+            "早上", "早晨", "上午", "中午", "下午", "傍晚", "晚上", "半夜",
+            "凌晨", "深夜", "明天", "前天", "后天", "周末", "上周", "这周",
+            "下周", "最近", "待会儿", "回头", "顺手", "东西", "事情", "问题",
+            "时候", "地方", "一会儿", "这么", "那么", "一下儿", "一点儿",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def _strip_motif_fillers(gram: str) -> str:
+    """移除结构词与常见时间副词，只保留具体意象/行为汉字。"""
+    out: list[str] = []
+    i = 0
+    length = len(gram)
+    while i < length:
+        matched = ""
+        for word in _MOTIF_FILLER_WORDS:
+            if gram.startswith(word, i):
+                matched = word
+                break
+        if matched:
+            i += len(matched)
+            continue
+        out.append(gram[i])
+        i += 1
+    return "".join(out)
+
+
+def _concrete_motif_grams(text: str) -> dict[str, int]:
+    """提取文本中的具体意象 4-gram，返回 ``{4-gram: 残留具体汉字数}``。"""
+    content = _prepare(text)
+    if not content:
+        return {}
+    grams: dict[str, int] = {}
+    for run in _CJK_RUN_RE.findall(content):
+        if len(run) < 4:
+            continue
+        for idx in range(len(run) - 3):
+            gram = run[idx : idx + 4]
+            concrete_len = len(_strip_motif_fillers(gram))
+            if concrete_len >= 3:
+                prev = grams.get(gram, 0)
+                if concrete_len > prev:
+                    grams[gram] = concrete_len
+    return grams
+
+
+def repeated_motifs(text: str, recent_texts: Iterable[str]) -> list[str]:
+    """检查候选文本是否与最近主动消息复用了相同的具体意象/桥段。
+
+    识别条件（避免日常虚词/时间词误伤）：
+    - 存在单段 4 字全部为具体实词的重合片段（如「雪化泥水」），或
+    - 与同一条历史消息共享至少 2 个具体 4-gram（如「踩歪了一个键」「循环一首歌」）。
+    """
+    current = _concrete_motif_grams(text)
+    if not current:
+        return []
+    for previous_text in recent_texts:
+        prev = _concrete_motif_grams(previous_text)
+        if not prev:
+            continue
+        shared = [gram for gram in current if gram in prev]
+        if not shared:
+            continue
+        if any(current[gram] >= 4 for gram in shared) or len(shared) >= 2:
+            return shared
+    return []
+
+
 __all__ = [
     "FORMULA_FAMILIES",
     "FORMULA_LABELS",
@@ -287,6 +363,7 @@ __all__ = [
     "formula_families_in_order",
     "is_recall_question",
     "repeated_families",
+    "repeated_motifs",
     "skeleton_similarity",
     "text_skeleton",
 ]

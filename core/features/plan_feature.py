@@ -8,6 +8,7 @@ from astrbot.api import logger
 
 from ..domain.domain_enums import HookPoint, StageResult
 from ..pipeline.stage_protocol import BaseStage
+from ..services.guard_service import get_recent_proactive_steering
 
 
 class PlanStage(BaseStage):
@@ -22,6 +23,14 @@ class PlanStage(BaseStage):
 
     async def handle(self, ctx) -> StageResult:
         plugin = self.orchestrator.plugin
+        steering = get_recent_proactive_steering(plugin, ctx.session_id)
+        humanization = ctx.extra.get("humanization")
+        if not isinstance(humanization, dict):
+            humanization = {}
+        for key, value in steering.items():
+            humanization.setdefault(key, value)
+        ctx.extra["humanization"] = humanization
+
         session_config = plugin.config_service.get_session_config(ctx.session_id) or {}
         planner = getattr(plugin, "planner_service", None)
         if planner is None:
@@ -95,6 +104,22 @@ def build_generation_context(ctx: Any) -> str:
     rhythm = humanization.get("rhythm") or {}
     if rhythm.get("active_hours_label"):
         lines.append(f"对方活跃时段：{rhythm['active_hours_label']}")
+    if humanization.get("last_proactive_had_question"):
+        lines.append(
+            "问句交替要求：上一条主动消息已经提问或反问过，本轮严禁再以问句或问号收尾。"
+        )
+    recent_proactive = humanization.get("recent_proactive_texts") or []
+    if recent_proactive:
+        proactive_lines = [
+            f"- {str(item).strip()[:60]}"
+            for item in list(recent_proactive)[-3:]
+            if str(item or "").strip()
+        ]
+        if proactive_lines:
+            lines.append(
+                "最近已发主动消息（严禁复用相同具体事件、桥段或结尾句式）：\n"
+                + "\n".join(proactive_lines)
+            )
     memory_context = str(extra.get("memory_context") or "").strip()
     if memory_context:
         lines.append(f"长期记忆：\n{memory_context[:450]}")

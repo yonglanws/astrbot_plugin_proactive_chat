@@ -135,17 +135,17 @@ class PlannerService(GenerationSettingsMixin):
             '{"topic": "具体话题/切入细节", "goal": "这次想达到的目的", '
             '"tone": "语气", "avoid": "本轮要避免的事"}\n\n'
             "规划要求：\n"
-            "- topic 必须是一个具体的新切入角度（优先从「本轮候选话题角度」里挑），"
-            "不要写成「回忆对方之前说过的 X」；\n"
-            "- avoid 里必须写明本轮不要用的句式"
-            "（回忆对方开场 / 自述后问对方在干嘛 / 催吃饭睡觉）。\n\n"
+            "- topic 必须是全新具体细节（优先挑「本轮候选话题角度」），"
+            "勿写成「回忆对方说过X」或复用最近发过的相同桥段；\n"
+            "- 若上一条主动消息已提问，goal 必须设为纯陈述分享且勿再反问；\n"
+            "- avoid 写明禁用的句式（回忆开场/自述后查岗/催喝水睡觉）。\n\n"
             f"{context_text[:1500]}"
         )
         for idx, provider in enumerate(providers):
             try:
                 req = build_provider_request(
                     prompt=prompt,
-                    session_id=session_id,
+                    session_id="",
                     contexts=[],
                     system_prompt=_PLANNER_SYSTEM,
                     extra_parts=[],
@@ -251,7 +251,9 @@ class CriticService(GenerationSettingsMixin):
             "是否符合人格、是否重复/过长/像客服/连续索取回应。\n"
             "重点检查这些八股句式，命中任意一条都判不通过：\n"
             "- 「突然想起你…」「你之前说…」「昨晚那位…」+ 反问；\n"
-            "- 「我刚做完 X，你那边在干嘛」这种固定两段式；\n"
+            "- 「我刚做完 X，你那边在干嘛」这种固定两段式或结尾硬塞提问；\n"
+            "- 复用最近发过的主动消息里用过的具体细节、事件或意象；\n"
+            "- 上一条主动消息已经提问时，本轮又以问句或问号收尾；\n"
             "- 催对方喝水、吃饭、睡觉、穿暖。\n"
             "只输出 JSON：\n"
             '{"pass": true 或 false, "reason": "一句理由", '
@@ -263,7 +265,7 @@ class CriticService(GenerationSettingsMixin):
             try:
                 req = build_provider_request(
                     prompt=prompt,
-                    session_id=session_id,
+                    session_id="",
                     contexts=[],
                     system_prompt=_CRITIC_SYSTEM,
                     extra_parts=[],

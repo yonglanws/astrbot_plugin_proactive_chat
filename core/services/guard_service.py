@@ -24,6 +24,7 @@ from ..domain.formula import (
     formula_families_in_order,
     is_recall_question,
     repeated_families,
+    repeated_motifs,
     skeleton_similarity,
 )
 from ..domain.humanization import (
@@ -96,6 +97,41 @@ def _detect_canned_opener(text: str) -> str | None:
         if pattern.search(content):
             return name
     return None
+
+
+def get_recent_proactive_steering(
+    plugin: Any,
+    session_id: str,
+    *,
+    limit: int = 4,
+) -> dict[str, Any]:
+    """读取最近主动消息列表及上一条是否含问句，供 Plan / Writer / Critic 复用。"""
+    guard = getattr(plugin, "guard_service", None)
+    raw: list[Any] = []
+    if guard is not None and callable(getattr(guard, "recent_texts", None)):
+        try:
+            raw = list(guard.recent_texts(session_id) or [])
+        except Exception:
+            raw = []
+    if not raw:
+        session_data = getattr(plugin, "session_data", None)
+        if isinstance(session_data, Mapping):
+            payload = session_data.get(session_id, {})
+            if isinstance(payload, Mapping):
+                stored = payload.get(LAST_PROACTIVE_TEXTS_KEY)
+                if isinstance(stored, list):
+                    raw = stored
+
+    recent_texts = [
+        str(item).strip()[:100]
+        for item in raw[-max(1, limit) :]
+        if str(item or "").strip()
+    ]
+    last_text = recent_texts[-1] if recent_texts else ""
+    return {
+        "recent_proactive_texts": recent_texts,
+        "last_proactive_had_question": bool(last_text and has_question(last_text)),
+    }
 
 
 def _trim_at_boundary(text: str, max_chars: int) -> str:
@@ -268,6 +304,13 @@ class GuardService:
             if text_similarity(content, previous) >= settings.repeat_similarity:
                 reasons.append("repeated")
                 break
+        if "repeated" not in reasons and recent:
+            matched_motifs = repeated_motifs(content, recent[-6:])
+            if matched_motifs:
+                logger.info(
+                    f"[主动消息] 命中具体桥段重复：{matched_motifs[0]} 喵。"
+                )
+                reasons.append("repeated_motif")
 
         opener = _detect_canned_opener(content)
         if opener is not None:
@@ -470,6 +513,7 @@ class GuardService:
             "recall_question_template",
             "repeated_formula",
             "repeated_shape",
+            "repeated_motif",
             "repeated",
             "repetitive_opener",
         }
@@ -513,6 +557,7 @@ class GuardService:
         recent_block = "\n".join(f"- {item[:200]}" for item in recent) or "（无）"
         reason_labels = {
             "repeated": "和最近说过的话太像",
+            "repeated_motif": "和最近发过的主动消息复用了一样的具体桥段或意象",
             "repetitive_opener": "又用了“在干嘛/吃了吗/睡了吗”这类套路开场白",
             "too_long": "太长了，不像日常私聊",
             "too_many_questions": "连续提问太多，像在查户口",
@@ -527,26 +572,32 @@ class GuardService:
             "empty": "内容为空",
         }
         reason_text = "、".join(reason_labels.get(item, item) for item in reasons)
+        last_had_question = bool(recent and has_question(recent[-1]))
+        question_rule = (
+            "2. 上一条主动消息已经提问过，本轮严禁带任何问句或问号，用自然陈述收尾；\n"
+            if last_had_question
+            else "2. 最多只问一个问题，能用陈述句就别硬塞反问；\n"
+        )
         prompt = (
             "请把下面这条要主动发给私聊对象的消息改写得更自然、更像真人随手打的字。\n\n"
             f"需要修正的问题：{reason_text}\n"
             f"长度上限：{settings.max_message_chars} 字，建议更短。\n"
             "要求：\n"
             "1. 保留原意和人格语气，不要变成客服或情感导师；\n"
-            "2. 最多只问一个问题，不要连续追问；\n"
+            f"{question_rule}"
             "3. 不要提到“AI”“记忆”“系统”“提示词”；\n"
-            "4. 不要重复下面最近说过的话；\n"
+            "4. 不要重复或借用下面最近说过的话里的事件、细节和意象；\n"
             "5. 只输出改写后的消息正文。\n\n"
             f"最近说过的话：\n{recent_block}\n\n"
             f"原文：\n{text[: settings.max_message_chars * 2]}"
         )
         req = build_provider_request(
             prompt=prompt,
-            session_id=session_id,
+            session_id="",
             contexts=[],
             system_prompt=_REWRITE_SYSTEM,
             extra_parts=[],
-            conversation=conversation,
+            conversation=None,
         )
         response = await asyncio.wait_for(invoke_provider(provider, req), timeout=20.0)
         rewritten = str(getattr(response, "completion_text", "") or "").strip()
@@ -581,4 +632,5 @@ __all__ = [
     "LAST_PROACTIVE_TEXTS_KEY",
     "GuardService",
     "build_guard_plan_preview",
+    "get_recent_proactive_steering",
 ]

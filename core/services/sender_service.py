@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from contextvars import ContextVar
 from functools import lru_cache
+import inspect
 import math
 import random
 import re
@@ -436,10 +437,25 @@ class SenderService:
             persist_components = self._extract_chain_components(persist_chain)
             if any(not isinstance(comp, Plain) for comp in persist_components):
                 attachments_dir.mkdir(parents=True, exist_ok=True)
+            parts_kwargs: dict[str, Any] = {
+                "insert_attachment": insert_attachment,
+                "attachments_dir": attachments_dir,
+            }
+            try:
+                params = inspect.signature(
+                    message_chain_to_storage_message_parts
+                ).parameters
+                accepts_kwargs = any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD
+                    for param in params.values()
+                )
+                if "session_id" in params or accepts_kwargs:
+                    parts_kwargs["session_id"] = session_id
+            except (TypeError, ValueError):
+                pass
             message_parts = await message_chain_to_storage_message_parts(
                 persist_chain,
-                insert_attachment=insert_attachment,
-                attachments_dir=attachments_dir,
+                **parts_kwargs,
             )
             if not message_parts:
                 return
