@@ -561,16 +561,16 @@ class EventHandlers:
         self.plugin.scheduler_service.purge_related_jobs(normalized_session_id)
 
         if cancelled:
-            logger.info(
+            logger.debug(
                 f"[主动消息] 用户已回复喵，已取消 {self.plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的主动消息任务喵。"
             )
 
         if should_reset_counter:
-            logger.info(
+            logger.debug(
                 f"[主动消息] 重置 {self.plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的未回复计数器为0喵。"
             )
         else:
-            logger.info(
+            logger.debug(
                 f"[主动消息] {self.plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "
                 f"本次为敷衍回应，保留未回复计数并继续按强度排期喵。"
             )

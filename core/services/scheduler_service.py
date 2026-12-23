@@ -517,7 +517,7 @@ class SchedulerService:
                     session_config=session_config,
                 )
                 if adjusted > next_trigger_time + 1:
-                    logger.info(
+                    logger.debug(
                         f"[主动消息] 作息调整：下一次触发从 "
                         f"{datetime.fromtimestamp(next_trigger_time, tz=plugin.timezone).strftime('%H:%M')} "
                         f"调整到 "
@@ -1045,7 +1045,7 @@ class SchedulerService:
             if intensity_score is not None:
                 session_payload["last_schedule_intensity_score"] = intensity_score
 
-            logger.info(
+            logger.debug(
                 f"[主动消息] 已为 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 安排下一次主动消息喵，"
                 f"时间：{run_date.strftime('%Y-%m-%d %H:%M:%S')}（强度 "
                 f"{round(intensity_score, 1) if intensity_score is not None else '未参与'}）喵。"
