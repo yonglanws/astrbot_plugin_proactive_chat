@@ -24,9 +24,9 @@ except ImportError:  # pragma: no cover
 DEFAULT_PROACTIVE_PROMPT = (
     "（此刻 {{current_time}}，你想起对方，在 QQ/微信里随手发条私聊。）\n\n"
     "像真人打字，不像写小作文：\n"
-    "- 按下面给你的「这一条节奏」去发，有时候就五六个字，有时候两行超短气泡，别每次都写成同样长度的完整句子。\n"
-    "- 口感对比：像手机敲字（「手弹麻了 明天再练」），别像旁白描写（「指腹僵得发木，只能把琴架上让它凉快去」）。\n"
-    "- 直接丢一个念头、反应或接半截话头就行，不用交代背景、不用用「——」升华总结、不用续写前几次自己编过的道具/排练连续剧。\n"
+    "- 按下面给你的「这一条节奏」去发，一般一两句话、20–45 字左右（需要就用换行分成两条短气泡）。既别憋成没头没尾的半句话，也别写成六七十字的大段散文。\n"
+    "- 口感对比：像朋友随手发（「手弹麻了，副歌还是抢拍\n算了明天再练，先去躺会儿」），别像旁白描写（「指腹僵得发木，只能把琴架上让它凉快去」）。\n"
+    "- 直接说一个具体的念头、反应或接住话头就好，不用交代前因背景、不用用「——」升华总结、不用续写前几次自己编过的道具/排练连续剧。\n"
     "- 保持你的人格和语气，但别连着用同一个开头词。氛围「{{intensity_tier}}」，已未回复 {{unanswered_count}} 次：没回就平常心，别催别委屈。\n"
     "- 红线：别用「突然想起你/你之前说」开场，别写「我刚做完X，你那边在干嘛」，别催喝水/吃饭/睡觉；上一条问过或连着 2 条没回时，不带任何问句或问号。\n\n"
     "直接输出你要发的正文（分两条短气泡就用换行）。"
@@ -434,6 +434,7 @@ class LlmService:
             )
 
         humanization = humanization if isinstance(humanization, dict) else {}
+        caller_humanization = humanization
         conversation_state = humanization.get("conversation_state") or {}
         persona = humanization.get("persona") or {}
         rhythm = humanization.get("rhythm") or {}
@@ -565,6 +566,9 @@ class LlmService:
             topic_context=topic_context,
             topic_candidates=topic_candidates,
         )
+        # 回写采样到的节奏 ID 到调用方传入的 dict，避免前面因 copy 丢失持久化。
+        if humanization.get("texting_beat_id") and caller_humanization is not humanization:
+            caller_humanization["texting_beat_id"] = humanization["texting_beat_id"]
 
         try:
             provider = await self.resolve_chat_provider(session_id, session_config)

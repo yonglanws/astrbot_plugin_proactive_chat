@@ -83,7 +83,7 @@ BUILTIN_ANGLES: tuple[TopicAngle, ...] = (
     TopicAngle(
         "body_state",
         "犯困/饿了等小状态",
-        "十来个字说说自己此刻困、饿、发呆或刚醒，别催对方。",
+        "一两句说说自己此刻困、饿、发呆或刚醒的小感觉，别催对方。",
         ("困", "饿", "眼睛", "腰", "刚醒", "累", "打哈欠"),
     ),
     TopicAngle(
@@ -118,8 +118,8 @@ BUILTIN_ANGLES: tuple[TopicAngle, ...] = (
     ),
     TopicAngle(
         "pure_vibe",
-        "一句超短冒泡",
-        "就发十来个字的感叹、笑点或碎碎念，不加问号，把话留着。",
+        "轻松冒个泡",
+        "随手发一两句感叹、笑点或小碎碎念，自然点，不加问号。",
         ("啊", "唉", "呜", "哈哈", "嗯", "好", "爽"),
     ),
     TopicAngle(
@@ -282,7 +282,7 @@ def format_candidates_block(
         return ""
     lines = [
         "<topic_candidates>",
-        "本轮可选的轻量切入角度（挑一个写 10–35 字大白话就行，别写成小作文或道具续集）：",
+        "本轮可选的轻量切入角度（挑一个写一两句、20–40 字自然大白话就行，别写成小作文或道具续集）：",
     ]
     for angle in candidates:
         lines.append(f"- 【{angle.label}】{angle.hint}")

@@ -132,8 +132,8 @@ class PlannerService(GenerationSettingsMixin):
         prompt = (
             "为这次私聊主动发言做极简规划，只输出一行 JSON：\n"
             '{"angle":"15字内切入点","topic":"同angle","tone":"随手/好笑等",'
-            '"max_chars":28,"skip_question":true,"goal":"简短意图","avoid":"避开项"}\n'
-            "原则：优先接「最近对话」真实话头；否则挑轻松小点子(12–40字)；"
+            '"max_chars":38,"skip_question":true,"goal":"简短意图","avoid":"避开项"}\n'
+            "原则：优先接「最近对话」真实话头；否则挑轻松小点子(20–48字，可分两行)；"
             "不编道具/排练连续剧，不写起承转合；上轮已提问则 skip_question=true；"
             "avoid 写别重复的开头词或老套句式。\n\n"
             f"{context_text[:1450]}"
@@ -263,7 +263,7 @@ class CriticService(GenerationSettingsMixin):
 
         prompt = (
             "请审阅下面这条即将主动发给私聊对象的消息，判断它像不像真人用 QQ/微信随手发的话。\n"
-            "命中任意一条都判不通过，并直接 rewrite 成 12–35 字、口语、去书面感的版本：\n"
+            "命中任意一条都判不通过，并直接 rewrite 成 20–45 字、口语、去书面感的版本（可换行分两句）：\n"
             "- 像小作文/日记/散文（超过约 55 字还铺陈细节、用「——」升华或感叹收尾）；\n"
             "- 在续写前面主动消息里自己编的道具/排练/小故事连续剧；\n"
             "- 连续和前几条用同一个开头词/口癖（如连着「哼，」「对了」「呀吼」）；\n"

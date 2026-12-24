@@ -169,7 +169,7 @@ def test_texting_beat_scales_shorter_with_unanswered_and_avoids_repeat():
     )
 
     assert "不提问" in format_unanswered_calibration(2)
-    assert "15 字内" in format_unanswered_calibration(3)
+    assert "20 字左右" in format_unanswered_calibration(3)
     assert should_skip_topic_pool(unanswered_count=2) is True
     assert should_skip_topic_pool(unanswered_count=0, user_open_loop_count=1, intent="continue_topic") is True
     assert should_skip_topic_pool(unanswered_count=0, user_open_loop_count=0, intent="new_topic") is False
@@ -302,6 +302,45 @@ def test_proactive_provider_id_override():
     llm = LlmService(plugin)
     chosen = asyncio.run(llm.resolve_chat_provider(UMO))
     assert chosen is kimi_provider
+
+
+def test_texting_beat_id_written_back_to_caller_dict(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    async def fake_invoke(provider, req):
+        return SimpleNamespace(completion_text="刚下楼吹风，整个人都清醒了\n顺便买了杯热美式", result_chain=None)
+
+    monkeypatch.setattr(
+        "astrbot_plugin_proactive_chat.core.services.llm_service.invoke_provider",
+        fake_invoke,
+    )
+    plugin = SimpleNamespace(
+        config={},
+        timezone=None,
+        session_data={UMO: {"last_texting_beats": ["ultra_short"]}},
+        context_service=SimpleNamespace(
+            sanitize_history_content=lambda items: list(items),
+            make_temp_text_part=lambda txt: txt,
+        ),
+        telemetry=None,
+        intensity_service=None,
+        context=SimpleNamespace(get_using_provider=lambda umo=None: object()),
+    )
+    llm = LlmService(plugin)
+    llm.resolve_chat_provider = AsyncMock(return_value=object())
+    hum = {}
+    asyncio.run(
+        llm.generate_llm_response(
+            UMO,
+            {"proactive_prompt": ""},
+            [],
+            "persona",
+            0,
+            humanization=hum,
+        )
+    )
+    assert hum.get("texting_beat_id"), "texting_beat_id must be written back to caller dict"
 
 
 def test_user_open_loop_count_excludes_bot_questions():
