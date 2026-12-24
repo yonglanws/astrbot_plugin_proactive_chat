@@ -37,6 +37,46 @@ class PersonaStateService:
 
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
+        self._agent_life_present: bool | None = None
+        self._agent_life_checked_at = 0.0
+
+    def has_agent_life(self) -> bool:
+        """检测 astrbot_plugin_agent_life 是否已加载（仅查元数据，零跨插件 import）。"""
+        now = time.time()
+        if (
+            self._agent_life_present is not None
+            and now - self._agent_life_checked_at < 30.0
+        ):
+            return self._agent_life_present
+        present = False
+        context = getattr(self.plugin, "context", None)
+        getter = getattr(context, "get_all_stars", None)
+        if callable(getter):
+            try:
+                stars = getter()
+                if isinstance(stars, Mapping):
+                    items = list(stars.values())
+                elif isinstance(stars, (list, tuple)):
+                    items = list(stars)
+                else:
+                    items = []
+                for entry in items:
+                    name = str(
+                        getattr(entry, "name", "")
+                        or getattr(entry, "root_dir_name", "")
+                        or getattr(entry, "module_path", "")
+                        or ""
+                    ).lower()
+                    if "agent_life" in name:
+                        activated = getattr(entry, "activated", True)
+                        if activated is not False:
+                            present = True
+                            break
+            except Exception:
+                present = False
+        self._agent_life_present = present
+        self._agent_life_checked_at = now
+        return present
 
     # ------------------------------------------------------------------
     # 配置
@@ -123,7 +163,19 @@ class PersonaStateService:
             state = self.get_state(session_id, create=True)
         baseline = settings.baseline_energy
         local = self._local_datetime(timestamp)
-        curve = persona_energy_curve(local.hour)
+        payload = (
+            getattr(self.plugin, "session_data", {}).get(session_id, {})
+            if isinstance(getattr(self.plugin, "session_data", {}), dict)
+            else {}
+        )
+        archetype = str(payload.get("persona_archetype") or "default") if isinstance(payload, dict) else "default"
+        from ..domain.texting_style import persona_energy_curve_for
+
+        curve = (
+            persona_energy_curve_for(local.hour, archetype)
+            if archetype and archetype != "default"
+            else persona_energy_curve(local.hour)
+        )
         is_weekend = local.weekday() >= 5
 
         if not settings.enabled:
@@ -318,13 +370,18 @@ class PersonaStateService:
             multiplier = clamp(
                 1.0 - settings.low_energy_probability_reduction * deficit
             )
+        activity_text = str(state.get("activity") or "")
+        # 若已加载 agent_life，生活背景统一交由 agent_life 注入，避免双世界观打架。
+        if self.has_agent_life():
+            activity_text = ""
         return {
             "enabled": settings.enabled,
             "energy": round(energy, 3),
             "energy_percent": int(round(energy * 100)),
             "mood": mood,
             "mood_label": MOOD_LABELS.get(mood, mood),
-            "activity": str(state.get("activity") or ""),
+            "activity": activity_text,
+            "agent_life_active": self.has_agent_life(),
             "probability_multiplier": round(multiplier, 3),
             "updated_at": state.get("updated_at"),
         }

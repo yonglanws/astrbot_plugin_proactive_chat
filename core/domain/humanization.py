@@ -175,6 +175,8 @@ class GuardSettings:
     formula_max_consecutive_blocks: int = 2
     shape_similarity: float = 0.85
     shape_recent_count: int = 4
+    block_ai_prose: bool = True
+    max_casual_chars: int = 95
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> GuardSettings:
@@ -213,6 +215,10 @@ class GuardSettings:
             ),
             shape_recent_count=_as_int(
                 raw.get("shape_recent_count"), 4, 1, 12
+            ),
+            block_ai_prose=_as_bool(raw.get("block_ai_prose"), True),
+            max_casual_chars=_as_int(
+                raw.get("max_casual_chars"), 95, 0, 500
             ),
         )
 
@@ -281,7 +287,7 @@ class DeliveryPlanSettings:
 
     enabled: bool = True
     max_bubbles: int = 3
-    bubble_length_threshold: int = 60
+    bubble_length_threshold: int = 38
     first_delay_min_seconds: float = 1.0
     first_delay_max_seconds: float = 4.0
     inter_bubble_min_seconds: float = 1.0
@@ -296,7 +302,7 @@ class DeliveryPlanSettings:
             enabled=_as_bool(raw.get("enable"), True),
             max_bubbles=_as_int(raw.get("max_bubbles"), 3, 1, 6),
             bubble_length_threshold=_as_int(
-                raw.get("bubble_length_threshold"), 60, 10, 500
+                raw.get("bubble_length_threshold"), 38, 10, 500
             ),
             first_delay_min_seconds=_as_float(
                 raw.get("first_delay_min_seconds"), 1.0, 0.0, 30.0
@@ -415,12 +421,13 @@ def _as_provider_ids(value: Any) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class GenerationSettings:
-    """多阶段生成：planner / writer / critic。"""
+    """多阶段生成：planner / writer / critic 与可选专用主动模型。"""
 
     planner_enabled: bool = False
     critic_enabled: bool = False
     planner_timeout_seconds: float = 8.0
     critic_timeout_seconds: float = 10.0
+    proactive_provider_id: str = ""
     planner_provider_id: str = ""
     critic_provider_id: str = ""
     planner_fallback_provider_ids: tuple[str, ...] = ()
@@ -438,6 +445,9 @@ class GenerationSettings:
             critic_timeout_seconds=_as_float(
                 raw.get("critic_timeout_seconds"), 10.0, 1.0, 60.0
             ),
+            proactive_provider_id=str(
+                raw.get("proactive_provider_id") or ""
+            ).strip(),
             planner_provider_id=str(
                 raw.get("planner_provider_id") or ""
             ).strip(),
@@ -689,24 +699,23 @@ INTENT_LABELS = {
 
 INTENT_BRIEFS = {
     Intent.CONTINUE_TOPIC: (
-        "延续你们上次没有聊完的具体话题，接着当时的细节说，"
-        "不要重新问“在干嘛”，也不要总结聊天记录。"
+        "接着上次没说完的话头随口补一句或回应一下，一两句短话就好，"
+        "不用总结前文，也不必硬加问号。"
     ),
     Intent.NEW_TOPIC: (
-        "开启一个轻量、具体的新话题。避免空泛问候，最好从你此刻的生活细节"
-        "或一个自然的好奇点切入。"
+        "抛一个轻巧的念头或刚撞见的小事，十几二十字就够，"
+        "不用铺垫背景，也不用收尾感慨。"
     ),
     Intent.CARE: (
-        "关心对方最近提到过的事或此刻的状态，语气轻一点，"
-        "只问一个具体问题，不要连续追问。"
+        "轻轻惦记一下对方最近的事或状态，点到为止、别催别说教，"
+        "可以用一句平淡的话关心，不一定非要提问。"
     ),
     Intent.SHARE_SELF: (
-        "分享你此刻的一件真实小事（不要编造重大事件），"
-        "再把话头自然交给对方，而不是自顾自说一大段。"
+        "随口提一句你这边的小事或吐槽，短一点，说完就停，"
+        "不用写成一段细节描写，也不用硬把话头甩回给对方。"
     ),
     Intent.ASK: (
-        "只问一个具体、容易回答的问题，不要连续提问，"
-        "也不要用审问式的语气。"
+        "只问一个轻松具体、随手就能答的小问题，不查户口、不连问。"
     ),
 }
 
@@ -922,7 +931,7 @@ def build_delivery_plan(
         return DeliveryPlan(reason="empty")
 
     explicit_lines = [line.strip() for line in normalized.splitlines() if line.strip()]
-    if settings.max_bubbles > 1 and len(explicit_lines) >= 2 and len(normalized) <= settings.bubble_length_threshold:
+    if settings.max_bubbles > 1 and len(explicit_lines) >= 2:
         merged_lines = _merge_short_or_punct_bubbles(explicit_lines)
         groups = _group_sentences(merged_lines, settings.max_bubbles)
     elif len(normalized) <= settings.bubble_length_threshold or settings.max_bubbles <= 1:

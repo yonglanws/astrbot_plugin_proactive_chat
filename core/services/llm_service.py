@@ -22,19 +22,14 @@ except ImportError:  # pragma: no cover
     EventType = None  # type: ignore[assignment]
 
 DEFAULT_PROACTIVE_PROMPT = (
-    "（此刻是 {{current_time}}。距离上次聊天已经过了一阵子，你想起对方，打算顺手发条私聊消息。）\n\n"
-    "参考状态：\n"
-    "- 你们最近的交流氛围偏向「{{intensity_tier}}」（之前发出未获回应的消息：{{unanswered_count}} 次）。\n"
-    "- 如果之前已经有消息没收到回复，保持平常心，语气自然轻巧，不要追问“怎么不回我”，也不要刻意表达委屈或粘人；对方可能只是在忙。\n"
-    "- 如果上面最近还留着没聊完的话头，就顺着那个细节自然接下去；如果话题已经收尾，可以随口分享一点此刻的生活小事、轻声关心近况，或聊一个轻松的新话题。\n"
-    "- 像平时在聊天软件里发消息一样说话：保持你自己的性格和口癖，简短口语化，一次说一件事就好；默认用自然的陈述分享或碎碎念收尾，不要为了凑互动在每条结尾硬抛问句。\n\n"
-    "句式红线（违反就等于没发）：\n"
-    "- 不要用「突然想起你…」「你之前说…」「昨晚那位…」这类回忆对方的句式开场；\n"
-    "- 不要写成「我刚做完 X，你那边在干嘛 / 你觉得呢」这种日常小作文加结尾反问；\n"
-    "- 不要重复你最近发过的主动消息里用过的具体事、细节或意象（比如同样的练琴失误、同一首曲子、同一种天气路况）；\n"
-    "- 不要催对方喝水、吃饭、睡觉、穿暖，也不要问「在干嘛/吃了吗/睡了吗/最近怎么样」；\n"
-    "- 最多一个问句；如果上一条主动消息已经提问或反问过，本轮不要带任何问句或问号，直接说出具体小事后停住。\n\n"
-    "直接说出你要发给对方的消息正文。"
+    "（此刻 {{current_time}}，你想起对方，在 QQ/微信里随手发条私聊。）\n\n"
+    "像真人打字，不像写小作文：\n"
+    "- 按下面给你的「这一条节奏」去发，有时候就五六个字，有时候两行超短气泡，别每次都写成同样长度的完整句子。\n"
+    "- 口感对比：像手机敲字（「手弹麻了 明天再练」），别像旁白描写（「指腹僵得发木，只能把琴架上让它凉快去」）。\n"
+    "- 直接丢一个念头、反应或接半截话头就行，不用交代背景、不用用「——」升华总结、不用续写前几次自己编过的道具/排练连续剧。\n"
+    "- 保持你的人格和语气，但别连着用同一个开头词。氛围「{{intensity_tier}}」，已未回复 {{unanswered_count}} 次：没回就平常心，别催别委屈。\n"
+    "- 红线：别用「突然想起你/你之前说」开场，别写「我刚做完X，你那边在干嘛」，别催喝水/吃饭/睡觉；上一条问过或连着 2 条没回时，不带任何问句或问号。\n\n"
+    "直接输出你要发的正文（分两条短气泡就用换行）。"
 )
 
 _PLACEHOLDER_RE = re.compile(r"\{\{(\w+)\}\}")
@@ -59,152 +54,188 @@ class LlmService:
         intensity_snapshot: dict | None = None,
         humanization: dict | None = None,
     ) -> str:
-        """构建每轮都会变化的运行时上下文块。"""
-        lines: list[str] = []
+        """构建每轮都会变化的运行时上下文块（自然人话处境 + 节奏采样）。"""
+        from datetime import datetime
+        from ..domain.texting_style import (
+            EMOTION_TONE_NOTES,
+            choose_texting_beat,
+            contrast_anchor,
+            format_fuzzy_time,
+            format_situation_note,
+        )
 
+        hum = humanization if isinstance(humanization, dict) else {}
+        state = hum.get("conversation_state") or {}
+        persona = hum.get("persona") or {}
+        rhythm = hum.get("rhythm") or {}
+        conversation_memory = hum.get("conversation_memory") or {}
+        now = time.time()
+
+        current_time = ""
         if include_time:
-            lines.append(f"- 当前时间：{format_current_time(self.plugin.timezone)}")
-        if include_unanswered:
-            lines.append(f"- 本次主动消息的未回复累计次数：{unanswered_count}")
+            try:
+                local_dt = datetime.fromtimestamp(now, tz=getattr(self.plugin, "timezone", None))
+                current_time = format_fuzzy_time(local_dt)
+            except Exception:
+                current_time = format_current_time(self.plugin.timezone)
+        tier_label = ""
+        if isinstance(intensity_snapshot, dict) and intensity_snapshot.get("score") is not None:
+            tier_label = str(intensity_snapshot.get("tier_label") or "")
 
-        lines.append("- 会话场景：私聊")
+        last_user_at = state.get("last_user_at") or rhythm.get("last_user_at")
+        last_proactive_at = state.get("last_proactive_at") or rhythm.get("last_proactive_at")
+        last_user_gap = (
+            format_relative_gap(now - last_user_at)
+            if isinstance(last_user_at, (int, float)) and last_user_at > 0
+            else ""
+        )
+        last_proactive_gap = (
+            format_relative_gap(now - last_proactive_at)
+            if isinstance(last_proactive_at, (int, float)) and last_proactive_at > 0
+            else ""
+        )
+        last_history_gap = ""
+        if not last_user_gap and not last_proactive_gap:
+            last_history_at = hum.get("last_history_at")
+            if isinstance(last_history_at, (int, float)) and last_history_at > 0:
+                last_history_gap = format_relative_gap(now - last_history_at)
 
-        if isinstance(intensity_snapshot, dict) and intensity_snapshot:
-            score = intensity_snapshot.get("score")
-            tier_label = intensity_snapshot.get("tier_label") or "未知"
-            if score is not None:
-                tier = intensity_snapshot.get("tier")
-                if tier in {"close", "blazing"}:
-                    lines.append(
-                        f"- 交流氛围：{tier_label}，对方最近聊得很投入，可以更自然地延续话题、分享日常或轻声表达想念。"
-                    )
-                elif tier == "warm":
-                    lines.append(
-                        f"- 交流氛围：{tier_label}，最近互动自然，适合顺着熟悉的话题聊或分享一件生活小事。"
-                    )
-                else:
-                    lines.append(
-                        f"- 交流氛围：{tier_label}，最近对方话不多，语气宜轻、宜短，不给对方回复压力。"
-                    )
+        energy_val = float(persona.get("energy", 0.6) or 0.6) if persona.get("enabled") else 0.6
+        energy_pct = persona.get("energy_percent", 60) if persona.get("enabled") else None
+        mood_label = str(persona.get("mood_label", "平静")) if persona.get("enabled") else ""
+        activity = str(persona.get("activity", "日常")) if persona.get("enabled") else ""
+        active_hours_label = (
+            str(rhythm.get("active_hours_label") or "") if rhythm.get("enabled") else ""
+        )
+        profile_text = (
+            str(conversation_memory.get("profile_summary") or "").strip()
+            if conversation_memory.get("enabled")
+            else ""
+        )
 
-        if isinstance(humanization, dict) and humanization:
-            lines.extend(self._build_humanization_lines(humanization))
+        lines = format_situation_note(
+            current_time=current_time,
+            unanswered_count=unanswered_count if include_unanswered else unanswered_count,
+            tier_label=tier_label,
+            state_label=str(state.get("state_label") or ""),
+            last_user_gap=last_user_gap,
+            last_proactive_gap=last_proactive_gap,
+            last_history_gap=last_history_gap,
+            mood_label=mood_label,
+            energy_percent=energy_pct,
+            activity=activity,
+            active_hours_label=active_hours_label,
+            intent_label=str(hum.get("intent_label") or ""),
+            intent_brief=str(hum.get("intent_brief") or ""),
+            profile_summary=profile_text,
+        )
+
+        # 采样本轮打字节奏（若上游已选好则直接复用，保持单轮一致）。
+        beat = None
+        preset_beat_id = str(hum.get("texting_beat_id") or "").strip()
+        if preset_beat_id:
+            from ..domain.texting_style import get_beat_by_id
+
+            beat = get_beat_by_id(preset_beat_id)
+        user_emotion = str(hum.get("user_emotion") or "").strip()
+        archetype = str(hum.get("persona_archetype") or "default").strip()
+        if beat is None:
+            profile_dict = conversation_memory.get("profile") or {}
+            avg_len = profile_dict.get("avg_length") if isinstance(profile_dict, dict) else None
+            beat = choose_texting_beat(
+                unanswered_count=unanswered_count,
+                energy=energy_val,
+                user_avg_length=avg_len,
+                last_had_question=bool(hum.get("last_proactive_had_question")),
+                intent=str(hum.get("intent") or ""),
+                user_emotion=user_emotion,
+                archetype=archetype,
+                recent_beat_ids=hum.get("recent_texting_beats") or (),
+            )
+            if isinstance(humanization, dict):
+                humanization["texting_beat_id"] = beat.id
+
+        if user_emotion in EMOTION_TONE_NOTES:
+            lines.append(EMOTION_TONE_NOTES[user_emotion])
+        if hum.get("holiday_already_mentioned"):
+            lines.append("今天已经提过节日了，这条就别再提节日祝福。")
+        lines.append(f"这一条节奏：{beat.label}——{beat.hint}")
+        lines.append(contrast_anchor())
+
+        if conversation_memory.get("enabled"):
+            user_loop_count = int(
+                conversation_memory.get(
+                    "user_open_loop_count",
+                    conversation_memory.get("open_loop_count", 0),
+                )
+                or 0
+            )
+            if user_loop_count > 0:
+                lines.append(f"对方还有 {user_loop_count} 个未说完的事，合适就顺嘴接一句。")
+
+        lines.extend(self._build_humanization_lines(hum))
 
         if not lines:
             return ""
-
         return "<dynamic_context>\n" + "\n".join(lines) + "\n</dynamic_context>"
 
     @staticmethod
     def _build_humanization_lines(humanization: dict) -> list[str]:
-        """把关系状态、意图、精力与作息压缩成少量提示行。"""
+        """补充本轮写作灵感、防八股警示、问句交替与去重提醒。"""
         lines: list[str] = []
-        state = humanization.get("conversation_state") or {}
-        if state.get("state_label"):
-            lines.append(
-                f"- 当前关系状态：{state['state_label']}"
-                + (
-                    f"（原因：{state['reason']}）"
-                    if state.get("reason")
-                    else ""
-                )
-            )
-        now = time.time()
-        rhythm = humanization.get("rhythm") or {}
-        last_user_at = state.get("last_user_at") or rhythm.get("last_user_at")
-        last_proactive_at = state.get("last_proactive_at") or rhythm.get(
-            "last_proactive_at"
-        )
-        if isinstance(last_user_at, (int, float)) and last_user_at > 0:
-            lines.append(
-                f"- 对方最后一条消息：{format_relative_gap(now - last_user_at)}"
-            )
-        if isinstance(last_proactive_at, (int, float)) and last_proactive_at > 0:
-            lines.append(
-                f"- 你上一次主动消息：{format_relative_gap(now - last_proactive_at)}"
-            )
-        if not (
-            (isinstance(last_user_at, (int, float)) and last_user_at > 0)
-            or (isinstance(last_proactive_at, (int, float)) and last_proactive_at > 0)
-        ):
-            last_history_at = humanization.get("last_history_at")
-            if isinstance(last_history_at, (int, float)) and last_history_at > 0:
-                lines.append(
-                    f"- 距上一条历史消息：{format_relative_gap(now - last_history_at)}"
-                )
-        intent_label = humanization.get("intent_label")
-        brief = humanization.get("intent_brief")
-        if intent_label:
-            lines.append(
-                f"- 本轮主动意图：{intent_label}"
-                + (f"。{brief}" if brief else "")
-            )
-
-        persona = humanization.get("persona") or {}
-        if persona.get("enabled"):
-            lines.append(
-                f"- 你此刻的状态：{persona.get('mood_label', '平静')}，"
-                f"精力 {persona.get('energy_percent', 60)}%，"
-                f"{persona.get('activity', '日常')}。"
-                "状态低时就短一点、轻一点，不要硬撑热情。"
-            )
-
-        if rhythm.get("enabled"):
-            active_hours_label = rhythm.get("active_hours_label", "样本不足")
-            if active_hours_label and active_hours_label != "样本不足":
-                lines.append(f"- 对方通常活跃时段：{active_hours_label}。")
-
-        conversation_memory = humanization.get("conversation_memory") or {}
-        if conversation_memory.get("enabled"):
-            open_loop_count = int(
-                conversation_memory.get("open_loop_count", 0) or 0
-            )
-            if open_loop_count > 0:
-                lines.append(
-                    f"- 还有 {open_loop_count} 个未闭环话题；"
-                    "优先自然跟进其中一条，不要逐条追问。"
-                )
-            profile_text = str(
-                conversation_memory.get("profile_summary") or ""
-            ).strip()
-            if profile_text:
-                lines.append(f"- 对方表达习惯：{profile_text}")
 
         plan = humanization.get("plan") or {}
         if plan:
             plan_parts = []
-            if plan.get("topic"):
+            if plan.get("angle"):
+                plan_parts.append(f"切入点={plan['angle']}")
+            elif plan.get("topic"):
                 plan_parts.append(f"话题={plan['topic']}")
-            if plan.get("goal"):
+            if plan.get("goal") and not plan.get("angle"):
                 plan_parts.append(f"目标={plan['goal']}")
             if plan.get("tone"):
                 plan_parts.append(f"语气={plan['tone']}")
+            max_chars = plan.get("max_chars")
+            if isinstance(max_chars, (int, float)) and max_chars > 0:
+                plan_parts.append(f"约 {int(max_chars)} 字以内")
+            if plan.get("skip_question") is True:
+                plan_parts.append("不提问")
             if plan.get("avoid"):
-                plan_parts.append(f"避免={plan['avoid']}")
+                plan_parts.append(f"避开={plan['avoid']}")
             if plan_parts:
-                lines.append("- 本轮写作计划：" + "；".join(plan_parts))
+                lines.append("本轮灵感：" + "；".join(plan_parts))
 
         formula_warning = str(humanization.get("formula_warning") or "").strip()
         if formula_warning:
-            lines.append(f"- {formula_warning}")
+            lines.append(formula_warning)
 
         if humanization.get("last_proactive_had_question"):
             lines.append(
-                "- 问句交替要求：你上一条主动消息已经提问/反问过，"
-                "本轮严禁再以问句、反问或问号结尾（包括“你那边呢/在干嘛/…吗”），"
-                "只自然分享眼前的一件小事或感受，说完就停。"
+                "问句交替要求：上一条主动消息已经提问过，本轮严禁再以问句、反问或问号结尾，说完就停。"
             )
         recent_proactive = humanization.get("recent_proactive_texts") or []
         if recent_proactive:
-            snippets = [
-                str(item).strip()[:60]
+            from ..domain.content_text import strip_sticker_tags
+            from ..domain.formula import extract_opener_prefix
+
+            cleaned_recent = [
+                strip_sticker_tags(str(item)).strip()
                 for item in list(recent_proactive)[-3:]
-                if str(item or "").strip()
             ]
+            snippets = [item[:60] for item in cleaned_recent if item]
             if snippets:
                 lines.append(
-                    "- 最近已发过的主动消息（严禁重复相同事件、具体细节、意象或“碎碎念+反问”结构）："
+                    "最近发过（换个完全不同的点子，别续写前面的事）："
                     + " ｜ ".join(snippets)
+                )
+            openers = []
+            for item in cleaned_recent:
+                prefix = extract_opener_prefix(item)
+                if prefix and prefix not in openers:
+                    openers.append(prefix)
+            if openers:
+                lines.append(
+                    "别再用这些词开头：" + "、".join(f"「{op}」" for op in openers[:4])
                 )
 
         return lines
@@ -287,14 +318,56 @@ class LlmService:
     # ------------------------------------------------------------------
     # Provider 解析
     # ------------------------------------------------------------------
-    async def resolve_chat_provider(self, session_id: str) -> Any:
+    async def resolve_chat_provider(
+        self,
+        session_id: str,
+        session_config: dict | None = None,
+    ) -> Any:
         """解析用于本轮请求的 Provider 实例。
 
-        直接使用 AstrBot 为当前会话配置好的聊天 Provider，不再额外引入
-        插件级聊天 Provider 配置。planner / critic / 话题判定仍可按需
-        选择各自的专用 Provider。
+        若配置了 ``humanization_settings.generation_settings.proactive_provider_id``，
+        优先使用该专用模型（仅影响主动消息生成，不动普通聊天）；否则跟随当前
+        会话的聊天 Provider。
         """
         plugin = self.plugin
+        override_id = ""
+        cfg = session_config
+        if not isinstance(cfg, dict):
+            cfg_svc = getattr(plugin, "config_service", None)
+            if cfg_svc is not None and callable(getattr(cfg_svc, "get_session_config", None)):
+                try:
+                    cfg = cfg_svc.get_session_config(session_id) or {}
+                except Exception:
+                    cfg = {}
+        if isinstance(cfg, dict):
+            hum_cfg = cfg.get("humanization_settings")
+            gen_cfg = hum_cfg.get("generation_settings") if isinstance(hum_cfg, dict) else None
+            if isinstance(gen_cfg, dict):
+                override_id = str(gen_cfg.get("proactive_provider_id") or "").strip()
+        if not override_id:
+            root_cfg = getattr(plugin, "config", None)
+            if isinstance(root_cfg, dict):
+                priv = root_cfg.get("private_settings") or root_cfg.get("friend_settings") or {}
+                hum_cfg = priv.get("humanization_settings") if isinstance(priv, dict) else None
+                gen_cfg = hum_cfg.get("generation_settings") if isinstance(hum_cfg, dict) else None
+                if isinstance(gen_cfg, dict):
+                    override_id = str(gen_cfg.get("proactive_provider_id") or "").strip()
+
+        if override_id:
+            try:
+                provider = await plugin.context.provider_manager.get_provider_by_id(
+                    override_id
+                )
+                if provider:
+                    return provider
+                logger.warning(
+                    f"[主动消息] 专用主动模型 Provider({override_id}) 未找到，回退到会话默认 Provider 喵。"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[主动消息] 获取专用主动模型 Provider({override_id}) 失败（{e}），回退到会话默认 Provider 喵。"
+                )
+
         provider_id = None
         try:
             provider_id = await plugin.context.get_current_chat_provider_id(session_id)
@@ -423,6 +496,53 @@ class LlmService:
                 humanization = dict(humanization)
                 for key, value in steering.items():
                     humanization.setdefault(key, value)
+        # 注入近期打字节奏历史、情绪感知、人格指纹与节日防复读状态（零 LLM 成本）。
+        from datetime import datetime
+        from ..domain.texting_style import (
+            LAST_HOLIDAY_KEY,
+            TEXTING_BEATS_KEY,
+            detect_user_emotion,
+            infer_persona_archetype,
+        )
+
+        sd = getattr(plugin, "session_data", None)
+        payload = sd.get(session_id) if isinstance(sd, dict) else None
+        extra_hum: dict[str, Any] = {}
+        if "recent_texting_beats" not in humanization and isinstance(payload, dict):
+            beats = payload.get(TEXTING_BEATS_KEY)
+            if isinstance(beats, list) and beats:
+                extra_hum["recent_texting_beats"] = [str(b) for b in beats[-4:]]
+        if "persona_archetype" not in humanization:
+            archetype = infer_persona_archetype(system_prompt)
+            extra_hum["persona_archetype"] = archetype
+            if isinstance(payload, dict) and archetype != "default":
+                payload["persona_archetype"] = archetype
+        if "user_emotion" not in humanization:
+            recent_user_texts = [
+                str(m.get("content") or "")
+                for m in history_messages
+                if isinstance(m, dict) and m.get("role") == "user"
+            ][-2:]
+            if not recent_user_texts and platform_context:
+                recent_user_texts = [
+                    line.split(":", 1)[1].strip()
+                    for line in platform_context.splitlines()
+                    if ":" in line and not line.startswith("---") and not line.startswith("<")
+                ][-2:]
+            emotion = detect_user_emotion(recent_user_texts)
+            if emotion:
+                extra_hum["user_emotion"] = emotion
+        if "holiday_already_mentioned" not in humanization and isinstance(payload, dict):
+            try:
+                today_key = datetime.now(tz=getattr(plugin, "timezone", None)).strftime("%Y-%m-%d")
+            except Exception:
+                today_key = datetime.now().strftime("%Y-%m-%d")
+            if str(payload.get(LAST_HOLIDAY_KEY) or "") == today_key:
+                extra_hum["holiday_already_mentioned"] = True
+        if extra_hum:
+            humanization = dict(humanization)
+            for k, v in extra_hum.items():
+                humanization.setdefault(k, v)
         # prompt_context 关闭时不追加强度动态上下文；用户在模板里显式写的
         # 占位符仍会正常替换，避免“配置关闭”与“模板要求”互相打架。
         context_intensity_snapshot = intensity_snapshot
@@ -446,7 +566,10 @@ class LlmService:
             topic_candidates=topic_candidates,
         )
 
-        provider = await self.resolve_chat_provider(session_id)
+        try:
+            provider = await self.resolve_chat_provider(session_id, session_config)
+        except TypeError:
+            provider = await self.resolve_chat_provider(session_id)
         if not provider:
             logger.warning("[主动消息] 未找到 LLM Provider，放弃并重新调度喵。")
             return None, final_user_simulation_prompt

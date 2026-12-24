@@ -19,8 +19,11 @@ from typing import Any, Mapping
 from astrbot.api import logger
 
 from ..adapters.astrbot_provider import build_provider_request, invoke_provider
+from ..domain.content_text import strip_sticker_tags
 from ..domain.formula import (
     FORMULA_LABELS,
+    detect_ai_prose_issues,
+    extract_opener_prefix,
     formula_families_in_order,
     is_recall_question,
     repeated_families,
@@ -197,7 +200,7 @@ class GuardService:
     def record_sent_text(
         self, session_id: str, text: str, *, settings: GuardSettings | None = None
     ) -> None:
-        content = str(text or "").strip()
+        content = strip_sticker_tags(str(text or "")).strip()
         if not content:
             return
         settings = settings or self.get_settings()
@@ -321,6 +324,13 @@ class GuardService:
                 1 for item in recent_openers if item is not None
             ) >= 2:
                 reasons.append("repetitive_opener")
+        elif recent:
+            prefix = extract_opener_prefix(content)
+            if prefix:
+                lookback = recent[-1:] if prefix == "刚" else recent[-2:]
+                recent_prefixes = [extract_opener_prefix(item) for item in lookback]
+                if prefix in recent_prefixes:
+                    reasons.append("repetitive_opener")
 
         if has_question(content) and not self._user_replied_since_last_proactive(
             session_id
@@ -338,6 +348,30 @@ class GuardService:
             reasons.extend(
                 self._check_formula(session_id, content, settings, now=now)
             )
+
+        if settings.block_ai_prose:
+            max_blocks = int(settings.formula_max_consecutive_blocks)
+            streak = self.formula_block_streak(session_id) if max_blocks > 0 else 0
+            if max_blocks <= 0 or streak < max_blocks:
+                prose_issues = detect_ai_prose_issues(
+                    content,
+                    max_casual_chars=settings.max_casual_chars
+                    if settings.max_message_chars > settings.max_casual_chars
+                    else 0,
+                )
+                for issue in prose_issues:
+                    if issue not in reasons:
+                        reasons.append(issue)
+                # 连着 2 条以上未回复时，再发问句会非常像催回复/刷存在感。
+                payload = getattr(self.plugin, "session_data", {}).get(session_id, {})
+                unanswered = 0
+                if isinstance(payload, Mapping):
+                    try:
+                        unanswered = max(0, int(payload.get("unanswered_count", 0) or 0))
+                    except (TypeError, ValueError):
+                        unanswered = 0
+                if unanswered >= 2 and has_question(content) and "question_while_unanswered" not in reasons:
+                    reasons.append("question_while_unanswered")
 
         blocked_patterns = str(settings.blocked_patterns or "").strip()
         if blocked_patterns:
@@ -558,8 +592,13 @@ class GuardService:
         reason_labels = {
             "repeated": "和最近说过的话太像",
             "repeated_motif": "和最近发过的主动消息复用了一样的具体桥段或意象",
-            "repetitive_opener": "又用了“在干嘛/吃了吗/睡了吗”这类套路开场白",
+            "repetitive_opener": "又用了套路开场白或和前两条一样的开头词",
             "too_long": "太长了，不像日常私聊",
+            "essay_length": "写成了一整段小作文，需要压缩成 12–35 字随手口语",
+            "prose_em_dash": "用了书面的「——」转折/抒情结构",
+            "prose_dense_clauses": "一句话塞了太多分句，像书面小作文，需要拆短或砍掉铺垫",
+            "question_while_unanswered": "连着多条没回复还在提问，改成纯陈述的轻量冒泡",
+            "summary_moral_tail": "结尾有刻意的升华/总结感慨味",
             "too_many_questions": "连续提问太多，像在查户口",
             "ai_self_reference_or_neediness": "有 AI 自指或索取情绪价值的味道",
             "ai_tone": "客服腔/过度礼貌",
@@ -579,14 +618,14 @@ class GuardService:
             else "2. 最多只问一个问题，能用陈述句就别硬塞反问；\n"
         )
         prompt = (
-            "请把下面这条要主动发给私聊对象的消息改写得更自然、更像真人随手打的字。\n\n"
+            "请把下面这条要主动发给私聊对象的消息改写得像真人用 QQ/微信随手敲出来的字。\n\n"
             f"需要修正的问题：{reason_text}\n"
-            f"长度上限：{settings.max_message_chars} 字，建议更短。\n"
+            f"目标长度：12–35 字（硬上限 {settings.max_message_chars} 字），可换行分成两条很短的消息。\n"
             "要求：\n"
-            "1. 保留原意和人格语气，不要变成客服或情感导师；\n"
+            "1. 保留原意和角色性格，砍掉多余铺陈、背景和结尾升华，去掉「——」和书面感；\n"
             f"{question_rule}"
             "3. 不要提到“AI”“记忆”“系统”“提示词”；\n"
-            "4. 不要重复或借用下面最近说过的话里的事件、细节和意象；\n"
+            "4. 不要重复下面最近说过的话里的事件、细节或开头词；\n"
             "5. 只输出改写后的消息正文。\n\n"
             f"最近说过的话：\n{recent_block}\n\n"
             f"原文：\n{text[: settings.max_message_chars * 2]}"

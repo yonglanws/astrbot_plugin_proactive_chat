@@ -243,9 +243,9 @@ def format_open_loops(loops: Iterable[Mapping[str, Any]], *, now: float) -> str:
             continue
         kind = str(loop.get("kind") or "topic")
         label = {
-            "plan": "计划",
-            "event": "事件",
-            "question": "未回答的问题",
+            "plan": "对方计划",
+            "event": "对方事件",
+            "question": "你之前问过（对方未接，别追问）",
             "topic": "话题",
         }.get(kind, "话题")
         age_days = max(0.0, (now - float(loop.get("created_at", 0) or 0)) / 86400)
@@ -261,12 +261,8 @@ def format_open_loops(loops: Iterable[Mapping[str, Any]], *, now: float) -> str:
         return ""
     return (
         "<topic_ledger>\n"
-        "以下是你和对方最近还没有闭环的话题。可以自然跟进其中一条，"
-        "但不要逐条追问，也不要表现得像在核对清单：\n"
-        "- 跟进时直接说事情本身或你这边的新进展，"
-        "不要用「突然想起你…」「你之前说…」「昨晚那位…」这类回忆句式开场；\n"
-        "- 不要写成「我刚做完 X，你那边在干嘛」这种固定两段式。\n"
-        + "\n".join(lines[:5])
+        "近期还没闭环的话头（合适就顺嘴接一句，别逐条核对或硬问）：\n"
+        + "\n".join(lines[:4])
         + "\n</topic_ledger>"
     )
 

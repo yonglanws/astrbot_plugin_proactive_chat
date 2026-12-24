@@ -36,9 +36,15 @@ class IntentStage(BaseStage):
             energy = 0.6
 
         try:
-            open_loops = plugin.conversation_memory_service.open_loop_count(
-                session_id, session_config=session_config
-            )
+            mem_service = plugin.conversation_memory_service
+            if callable(getattr(mem_service, "user_open_loop_count", None)):
+                open_loops = mem_service.user_open_loop_count(
+                    session_id, session_config=session_config
+                )
+            else:
+                open_loops = mem_service.open_loop_count(
+                    session_id, session_config=session_config
+                )
         except Exception:
             open_loops = 0
 

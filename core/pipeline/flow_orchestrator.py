@@ -357,6 +357,7 @@ class FlowOrchestrator:
         *,
         llm_response_dispatched: bool = False,
         llm_original_text: str | None = None,
+        texting_beat_id: str | None = None,
     ) -> None:
         """主动消息任务完成后的收尾工作。
 
@@ -465,10 +466,11 @@ class FlowOrchestrator:
                     conversation_memory = getattr(
                         plugin, "conversation_memory_service", None
                     )
+                    clean_for_memory = persisted_response or assistant_response
                     if conversation_memory is not None:
                         conversation_memory.record_proactive(
                             normalized_session_id,
-                            assistant_response,
+                            clean_for_memory,
                             intent or "continue_topic",
                             session_config=session_config,
                         )
@@ -479,22 +481,53 @@ class FlowOrchestrator:
                             session_config=session_config,
                         )
                     guard_service = getattr(plugin, "guard_service", None)
-                    if guard_service is not None and (assistant_response or "").strip():
+                    if guard_service is not None and (clean_for_memory or "").strip():
                         guard_service.record_sent_text(
-                            normalized_session_id, assistant_response
+                            normalized_session_id, clean_for_memory
                         )
                     topic_pool_service = getattr(plugin, "topic_pool_service", None)
                     if topic_pool_service is not None and (
-                        assistant_response or ""
+                        clean_for_memory or ""
                     ).strip():
                         topic_pool_service.record_sent(
                             normalized_session_id,
-                            assistant_response,
+                            clean_for_memory,
                             session_config=session_config,
                         )
                     pacing_service = getattr(plugin, "pacing_service", None)
                     if pacing_service is not None:
                         pacing_service.record_sent(normalized_session_id)
+                    if texting_beat_id:
+                        from ..domain.texting_style import (
+                            MAX_RECENT_BEATS,
+                            TEXTING_BEATS_KEY,
+                        )
+
+                        sd_entry = plugin.session_data.setdefault(
+                            normalized_session_id, {}
+                        )
+                        beats = sd_entry.get(TEXTING_BEATS_KEY)
+                        if not isinstance(beats, list):
+                            beats = []
+                        beats.append(str(texting_beat_id))
+                        sd_entry[TEXTING_BEATS_KEY] = beats[-MAX_RECENT_BEATS:]
+                    from ..domain.texting_style import (
+                        LAST_HOLIDAY_KEY,
+                        detect_holiday_mention,
+                    )
+
+                    if detect_holiday_mention(clean_for_memory):
+                        from datetime import datetime as _dt
+
+                        try:
+                            today_key = _dt.now(
+                                tz=getattr(plugin, "timezone", None)
+                            ).strftime("%Y-%m-%d")
+                        except Exception:
+                            today_key = _dt.now().strftime("%Y-%m-%d")
+                        plugin.session_data.setdefault(normalized_session_id, {})[
+                            LAST_HOLIDAY_KEY
+                        ] = today_key
                 except Exception as e:
                     logger.debug(f"[主动消息] 记录拟人化状态失败喵: {e}")
 

@@ -29,6 +29,9 @@ class DeliberateStage(BaseStage):
         session_config = plugin.config_service.get_session_config(session_id) or {}
         extra = getattr(ctx, "extra", {}) or {}
 
+        hum = extra.get("humanization")
+        if not isinstance(hum, dict):
+            hum = {}
         (
             llm_response,
             final_user_prompt,
@@ -42,11 +45,13 @@ class DeliberateStage(BaseStage):
             conversation=extra.get("conversation"),
             platform_context=extra.get("platform_context", ""),
             intensity_snapshot=extra.get("intensity"),
-            humanization=extra.get("humanization"),
+            humanization=hum,
             memory_context=extra.get("memory_context", ""),
             topic_context=extra.get("topic_context", ""),
             topic_candidates=extra.get("topic_candidates", ""),
         )
+        if hum.get("texting_beat_id"):
+            ctx.extra["texting_beat_id"] = str(hum["texting_beat_id"])
         if not llm_response:
             # LLM 调用失败或无返回：中止并重调度。
             ctx.abort("llm_failed")

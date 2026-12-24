@@ -41,6 +41,7 @@ class RecordStage(BaseStage):
                 extra.get("llm_response_hooks_dispatched", False)
             ),
             llm_original_text=extra.get("llm_response_original_text"),
+            texting_beat_id=extra.get("texting_beat_id"),
         )
         return StageResult.CONTINUE
 

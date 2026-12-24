@@ -1,0 +1,332 @@
+"""针对拟人化重构的回归测试：反散文小作文、开头词去重、Planner 上下文保留、气泡尊重换行、标签清洗。"""
+
+from __future__ import annotations
+
+import random
+from types import SimpleNamespace
+
+from astrbot_plugin_proactive_chat.core.domain.formula import (
+    detect_ai_prose_issues,
+    extract_opener_prefix,
+)
+from astrbot_plugin_proactive_chat.core.domain.humanization import (
+    DeliveryPlanSettings,
+    build_delivery_plan,
+)
+from astrbot_plugin_proactive_chat.core.features.plan_feature import (
+    build_generation_context,
+)
+from astrbot_plugin_proactive_chat.core.services.conversation_memory_service import (
+    ConversationMemoryService,
+)
+from astrbot_plugin_proactive_chat.core.services.conversation_state_service import (
+    ConversationStateService,
+)
+from astrbot_plugin_proactive_chat.core.services.guard_service import GuardService
+from astrbot_plugin_proactive_chat.core.services.llm_service import (
+    DEFAULT_PROACTIVE_PROMPT,
+    LlmService,
+)
+
+UMO = "qq_official:FriendMessage:REFACTOR1"
+
+
+def _make_guard_plugin(extra_config=None):
+    cfg = {"private_settings": extra_config or {}}
+    return SimpleNamespace(config=cfg, session_data={})
+
+
+def test_extract_opener_prefix_normalizes_habits():
+    assert extract_opener_prefix("哼，那段旋律又改了一遍") == "哼"
+    assert extract_opener_prefix("刚刚出门风好大") == "刚"
+    assert extract_opener_prefix("呀吼～\n今天天气真不错") == "呀吼"
+    assert extract_opener_prefix("对了，晚上想吃面") == "对了"
+    assert extract_opener_prefix("我今天买了瓶汽水") == ""
+
+
+def test_detect_ai_prose_issues_catches_real_prod_samples():
+    em_dash_moral = (
+        "窗台那盆便利店买的迷你薄荷，用剪完片剩的玻璃杯当花盆养着，"
+        "今天居然冒了两片亮晶晶的新芽，一晒太阳满桌都是薄荷味——"
+        "平安夜收到这种小惊喜，运气也太好了吧♪"
+    )
+    issues = detect_ai_prose_issues(em_dash_moral)
+    assert "prose_em_dash" in issues
+    assert "summary_moral_tail" in issues
+
+    essay = "今天排练的时候我把后台那只老摇铃的铃舌重新系好了" * 4
+    assert "essay_length" in detect_ai_prose_issues(essay, max_casual_chars=95)
+
+    # 短消息、自然口语、短拟声破折号不能误伤
+    assert detect_ai_prose_issues("刚下楼买水，风大得离谱") == []
+    assert detect_ai_prose_issues("咻——水壶开了") == []
+    assert detect_ai_prose_issues("两行很短的气泡\n刚到家先躺会儿") == []
+
+
+def test_guard_blocks_repeated_habit_opener_and_strips_stickers():
+    plugin = _make_guard_plugin()
+    service = GuardService(plugin)
+    service.record_sent_text(UMO, '哼，刚才弹琴手都冻僵了<sticker name="发呆"/>')
+    assert "<sticker" not in service.recent_texts(UMO)[0]
+
+    reasons = service.check_text(
+        UMO,
+        "哼，晚饭打算吃咖喱",
+        settings=service.get_settings(),
+    )
+    assert "repetitive_opener" in reasons
+
+    # 换掉开头词后正常放行
+    ok_reasons = service.check_text(
+        UMO,
+        "晚饭打算吃咖喱，懒得做饭了",
+        settings=service.get_settings(),
+    )
+    assert "repetitive_opener" not in ok_reasons
+
+
+def test_guard_ai_prose_respects_safety_valve():
+    plugin = _make_guard_plugin(
+        {
+            "humanization_settings": {
+                "guard_settings": {
+                    "enable": True,
+                    "block_ai_prose": True,
+                    "formula_max_consecutive_blocks": 2,
+                    "max_message_chars": 300,
+                }
+            }
+        }
+    )
+    service = GuardService(plugin)
+    bad = (
+        "窗台那盆薄荷晒了太阳满桌都是香味——"
+        "平安夜收到这种小惊喜，运气也太好了吧♪"
+    )
+    assert "prose_em_dash" in service.check_text(UMO, bad, settings=service.get_settings())
+    service.record_formula_block(UMO)
+    service.record_formula_block(UMO)
+    # 达到连续拦截安全阀上限后放行，避免会话彻底静默
+    assert "prose_em_dash" not in service.check_text(UMO, bad, settings=service.get_settings())
+
+
+def test_plan_context_keeps_recent_chat_first_even_with_huge_inputs():
+    ctx = SimpleNamespace(
+        extra={
+            "system_prompt": "人设" * 500,
+            "memory_context": "记忆" * 500,
+            "topic_context": "账本" * 500,
+            "topic_candidates": "候选" * 500,
+            "history": [
+                {"role": "user", "content": '刚刚面试完，超紧张<sticker name="哭"/>'},
+                {"role": "assistant", "content": "辛苦了，结果什么时候出"},
+            ],
+            "humanization": {"intent_label": "延续话题"},
+        }
+    )
+    built = build_generation_context(ctx)
+    assert len(built) <= 1500
+    assert "刚刚面试完，超紧张" in built
+    assert "<sticker" not in built
+    assert built.index("最近对话：") < built.index("本轮候选话题角度：")
+
+
+def test_delivery_plan_preserves_explicit_newlines_above_threshold():
+    settings = DeliveryPlanSettings(max_bubbles=3, bubble_length_threshold=38)
+    text = "刚刚路过楼下看到一只超胖的橘猫\n蹲在电瓶车坐垫上死活不肯下去，车主都看傻了"
+    plan = build_delivery_plan(text, settings, rng=random.Random(1))
+    assert len(plan.bubbles) == 2
+    assert "橘猫" in plan.bubbles[0].text
+    assert "车主都看傻了" in plan.bubbles[1].text
+
+
+def test_llm_dynamic_context_includes_opener_hint_and_strips_stickers():
+    plugin = SimpleNamespace(config={}, timezone=None, session_data={})
+    llm = LlmService(plugin)
+    text = llm.build_dynamic_context_text(
+        1,
+        humanization={
+            "recent_proactive_texts": [
+                '哼，刚吃完晚饭<sticker name="日常"/>',
+                "呀吼，出门吹风了",
+            ]
+        },
+    )
+    assert "<sticker" not in text
+    assert "别再用这些词开头" in text
+    assert "「哼」" in text
+    assert "「呀吼」" in text
+    assert "这一条节奏：" in text
+    assert "口感对比：" in text
+    assert "像真人打字，不像写小作文" in DEFAULT_PROACTIVE_PROMPT
+
+
+def test_texting_beat_scales_shorter_with_unanswered_and_avoids_repeat():
+    from astrbot_plugin_proactive_chat.core.domain.texting_style import (
+        choose_texting_beat,
+        format_unanswered_calibration,
+        should_skip_topic_pool,
+    )
+
+    assert "不提问" in format_unanswered_calibration(2)
+    assert "15 字内" in format_unanswered_calibration(3)
+    assert should_skip_topic_pool(unanswered_count=2) is True
+    assert should_skip_topic_pool(unanswered_count=0, user_open_loop_count=1, intent="continue_topic") is True
+    assert should_skip_topic_pool(unanswered_count=0, user_open_loop_count=0, intent="new_topic") is False
+
+    # 连着 2 条未回复时，绝不能抽到提问类或稍长类节奏
+    rng = random.Random(7)
+    for _ in range(30):
+        beat = choose_texting_beat(unanswered_count=2, energy=0.9, rng=rng)
+        assert beat.allow_question is False
+        assert beat.id != "chatty_share"
+
+
+def test_dense_prose_commas_and_question_while_unanswered():
+    dense = "今天排练结束，顺便去买了杯咖啡，结果店员给我多加了一份奶泡，喝起来居然有点腻，早知道点美式了"
+    assert "prose_dense_clauses" in detect_ai_prose_issues(dense)
+    # 换行短气泡不能误伤
+    assert "prose_dense_clauses" not in detect_ai_prose_issues("买了杯咖啡\n奶泡加多了有点腻")
+
+    plugin = _make_guard_plugin()
+    plugin.session_data[UMO] = {"unanswered_count": 2}
+    service = GuardService(plugin)
+    reasons = service.check_text(UMO, "今天天气还挺好的，你那儿呢？", settings=service.get_settings())
+    assert "question_while_unanswered" in reasons
+
+
+def test_platform_history_prompt_has_no_duplicate_meta_and_strips_stickers():
+    from astrbot_plugin_proactive_chat.core.services.context_service import (
+        DEFAULT_PLATFORM_HISTORY_PROMPT,
+        ContextService,
+    )
+
+    assert "{{unanswered_count}}" not in DEFAULT_PLATFORM_HISTORY_PROMPT
+    assert "{{current_time}}" not in DEFAULT_PLATFORM_HISTORY_PROMPT
+    svc = ContextService(SimpleNamespace(timezone=None))
+    cleaned = svc.sanitize_platform_context_text('晚安啦<sticker name="睡觉"/>')
+    assert "<sticker" not in cleaned
+    assert "晚安啦" in cleaned
+
+
+def test_emotion_sensing_calibrates_beats_and_notes():
+    from astrbot_plugin_proactive_chat.core.domain.texting_style import (
+        choose_texting_beat,
+        detect_user_emotion,
+    )
+
+    assert detect_user_emotion(["今天考试考砸了，好难过"]) == "low"
+    assert detect_user_emotion(["熬大夜赶ddl，忙炸了"]) == "stressed"
+    assert detect_user_emotion(["好累啊，有点感冒"]) == "tired"
+    assert detect_user_emotion(["终于拿到offer太开心了"]) == "happy"
+    assert detect_user_emotion(["嗯嗯知道了"]) == ""
+
+    rng = random.Random(11)
+    for _ in range(30):
+        beat = choose_texting_beat(unanswered_count=0, user_emotion="low", rng=rng)
+        assert beat.id not in {"tiny_reaction", "chatty_share", "light_ping"}
+
+    plugin = SimpleNamespace(config={}, timezone=None, session_data={})
+    llm = LlmService(plugin)
+    note = llm.build_dynamic_context_text(
+        0,
+        humanization={"user_emotion": "low", "holiday_already_mentioned": True},
+    )
+    assert "有点难受/低落" in note
+    assert "今天已经提过节日了" in note
+
+
+def test_persona_archetype_energy_curve_and_fuzzy_time():
+    from datetime import datetime
+    from astrbot_plugin_proactive_chat.core.domain.texting_style import (
+        detect_holiday_mention,
+        format_fuzzy_time,
+        infer_persona_archetype,
+        persona_energy_curve_for,
+    )
+
+    assert infer_persona_archetype("她是25点Nightcord的作曲者，经常熬夜") == "night_owl"
+    assert infer_persona_archetype("性格冷淡寡言、话少") == "cool_quiet"
+    assert infer_persona_archetype("元气活泼、开朗热情") == "energetic"
+    assert persona_energy_curve_for(23, "night_owl") > persona_energy_curve_for(9, "night_owl")
+    assert format_fuzzy_time(datetime(2026, 12, 25, 2, 0)) == "周五凌晨"
+    assert format_fuzzy_time(datetime(2026, 12, 26, 15, 0)) == "周六下午"
+    assert detect_holiday_mention("平安夜快乐呀") == "平安夜"
+    assert detect_holiday_mention("今天晚饭吃拉面") == ""
+
+
+def test_agent_life_suppresses_generic_activity_text():
+    from astrbot_plugin_proactive_chat.core.services.persona_state_service import (
+        PersonaStateService,
+    )
+
+    star = SimpleNamespace(name="astrbot_plugin_agent_life", activated=True)
+    plugin = SimpleNamespace(
+        config={},
+        timezone=None,
+        session_data={},
+        context=SimpleNamespace(get_all_stars=lambda: [star]),
+    )
+    svc = PersonaStateService(plugin)
+    snap = svc.snapshot(UMO)
+    assert snap["agent_life_active"] is True
+    assert snap["activity"] == ""
+
+
+def test_proactive_provider_id_override():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    kimi_provider = SimpleNamespace(name="kimi")
+    default_provider = SimpleNamespace(name="default")
+    plugin = SimpleNamespace(
+        config={
+            "private_settings": {
+                "humanization_settings": {
+                    "generation_settings": {
+                        "proactive_provider_id": "午睡/kimi-k3.2-flash"
+                    }
+                }
+            }
+        },
+        context=SimpleNamespace(
+            provider_manager=SimpleNamespace(
+                get_provider_by_id=AsyncMock(
+                    side_effect=lambda pid: kimi_provider if pid == "午睡/kimi-k3.2-flash" else None
+                )
+            ),
+            get_current_chat_provider_id=AsyncMock(return_value="default_id"),
+            get_using_provider=lambda umo=None: default_provider,
+        ),
+    )
+    llm = LlmService(plugin)
+    chosen = asyncio.run(llm.resolve_chat_provider(UMO))
+    assert chosen is kimi_provider
+
+
+def test_user_open_loop_count_excludes_bot_questions():
+    plugin = SimpleNamespace(config={}, session_data={})
+    mem = ConversationMemoryService(plugin)
+    mem.record_proactive(UMO, "今天吃什么呀？", intent="ask")
+    assert mem.open_loop_count(UMO) == 1
+    assert mem.user_open_loop_count(UMO) == 0
+
+    from astrbot_plugin_proactive_chat.core.domain.humanization import ReplyQuality
+
+    mem.record_user_message(UMO, "明天下午要去面试", ReplyQuality.SUBSTANTIVE)
+    assert mem.user_open_loop_count(UMO) == 1
+
+
+def test_intent_weights_penalize_repeating_last_intent():
+    plugin = SimpleNamespace(config={}, session_data={})
+    state_svc = ConversationStateService(plugin)
+    d1 = state_svc.choose_intent(UMO, persona_energy=0.6, rng=random.Random(1))
+    w_before = d1["weights"]["share_self"]
+    state_svc.record_proactive_sent(UMO, "share_self")
+    # Reset back to idle comparison by refreshing state with old timestamps
+    st = state_svc.get_state(UMO)
+    st["last_proactive_at"] = 0.0
+    st["last_user_at"] = 0.0
+    st["last_intent"] = "share_self"
+    d2 = state_svc.choose_intent(UMO, persona_energy=0.6, rng=random.Random(1))
+    assert d2["weights"]["share_self"] < w_before

@@ -862,6 +862,23 @@
                   "max": 12,
                   "step": 1
                 }
+              },
+              "block_ai_prose": {
+                "description": "✂️ 拦截 AI 散文小作文腔",
+                "type": "bool",
+                "default": true,
+                "hint": "拦截长段单气泡散文、书面破折号「——」抒情转折与刻意的总结升华结尾（受连续拦截安全阀保护）。"
+              },
+              "max_casual_chars": {
+                "description": "🧾 单段散文预警字数",
+                "type": "int",
+                "default": 95,
+                "hint": "无换行的单段消息超过此字数时按小作文腔拦截或改写；设为 0 关闭。",
+                "slider": {
+                  "min": 0,
+                  "max": 500,
+                  "step": 5
+                }
               }
             }
           },
@@ -890,8 +907,8 @@
               "bubble_length_threshold": {
                 "description": "📏 触发拆分的字数",
                 "type": "int",
-                "default": 60,
-                "hint": "超过该长度必定尝试拆分；较短消息若含换行或明显句界也会按自然节奏拆分，且短气泡末尾句号会口语化省略。",
+                "default": 38,
+                "hint": "超过该长度必定尝试拆分；含换行的多条短气泡会优先保留自然分条节奏，且短气泡末尾句号会口语化省略。",
                 "slider": {
                   "min": 10,
                   "max": 500,
@@ -1152,6 +1169,13 @@
                   "max": 60,
                   "step": 1
                 }
+              },
+              "proactive_provider_id": {
+                "description": "💬 主动消息专用 Provider",
+                "type": "string",
+                "default": "",
+                "_special": "select_provider",
+                "hint": "留空跟随当前会话聊天 Provider；指定后仅主动消息生成改用该模型（例如 午睡/kimi-k3.2-flash）。"
               },
               "planner_provider_id": {
                 "description": "🧠 planner 专用 Provider",

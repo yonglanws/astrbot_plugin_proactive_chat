@@ -130,16 +130,13 @@ class PlannerService(GenerationSettingsMixin):
             return None
 
         prompt = (
-            "请为下面这次私聊主动发言做一个简短规划。\n"
-            "只输出 JSON：\n"
-            '{"topic": "具体话题/切入细节", "goal": "这次想达到的目的", '
-            '"tone": "语气", "avoid": "本轮要避免的事"}\n\n'
-            "规划要求：\n"
-            "- topic 必须是全新具体细节（优先挑「本轮候选话题角度」），"
-            "勿写成「回忆对方说过X」或复用最近发过的相同桥段；\n"
-            "- 若上一条主动消息已提问，goal 必须设为纯陈述分享且勿再反问；\n"
-            "- avoid 写明禁用的句式（回忆开场/自述后查岗/催喝水睡觉）。\n\n"
-            f"{context_text[:1500]}"
+            "为这次私聊主动发言做极简规划，只输出一行 JSON：\n"
+            '{"angle":"15字内切入点","topic":"同angle","tone":"随手/好笑等",'
+            '"max_chars":28,"skip_question":true,"goal":"简短意图","avoid":"避开项"}\n'
+            "原则：优先接「最近对话」真实话头；否则挑轻松小点子(12–40字)；"
+            "不编道具/排练连续剧，不写起承转合；上轮已提问则 skip_question=true；"
+            "avoid 写别重复的开头词或老套句式。\n\n"
+            f"{context_text[:1450]}"
         )
         for idx, provider in enumerate(providers):
             try:
@@ -159,13 +156,31 @@ class PlannerService(GenerationSettingsMixin):
                 data = _parse_json_object(text)
                 if not isinstance(data, dict):
                     return None
-                plan = {
-                    "topic": str(data.get("topic") or "").strip()[:200],
+                angle = str(data.get("angle") or data.get("topic") or "").strip()[:120]
+                topic = str(data.get("topic") or angle).strip()[:200]
+                raw_max = data.get("max_chars")
+                try:
+                    max_chars = max(10, min(60, int(raw_max))) if raw_max is not None else 0
+                except (TypeError, ValueError):
+                    max_chars = 0
+                skip_q = data.get("skip_question")
+                if isinstance(skip_q, str):
+                    skip_q = skip_q.strip().lower() in {"true", "1", "yes", "是"}
+                elif skip_q is not None:
+                    skip_q = bool(skip_q)
+                plan: dict[str, Any] = {
+                    "topic": topic,
                     "goal": str(data.get("goal") or "").strip()[:200],
                     "tone": str(data.get("tone") or "").strip()[:100],
                     "avoid": str(data.get("avoid") or "").strip()[:200],
                 }
-                if any(plan.values()):
+                if angle:
+                    plan["angle"] = angle
+                if max_chars:
+                    plan["max_chars"] = max_chars
+                if skip_q is not None:
+                    plan["skip_question"] = skip_q
+                if any(plan.get(k) for k in ("topic", "goal", "tone", "avoid", "angle")):
                     logger.info("[主动消息] planner 已生成本轮写作计划喵。")
                     return plan
                 return None
@@ -247,18 +262,18 @@ class CriticService(GenerationSettingsMixin):
             }
 
         prompt = (
-            "请审阅下面这条即将主动发给私聊对象的消息。判断它是否自然、"
-            "是否符合人格、是否重复/过长/像客服/连续索取回应。\n"
-            "重点检查这些八股句式，命中任意一条都判不通过：\n"
-            "- 「突然想起你…」「你之前说…」「昨晚那位…」+ 反问；\n"
-            "- 「我刚做完 X，你那边在干嘛」这种固定两段式或结尾硬塞提问；\n"
-            "- 复用最近发过的主动消息里用过的具体细节、事件或意象；\n"
+            "请审阅下面这条即将主动发给私聊对象的消息，判断它像不像真人用 QQ/微信随手发的话。\n"
+            "命中任意一条都判不通过，并直接 rewrite 成 12–35 字、口语、去书面感的版本：\n"
+            "- 像小作文/日记/散文（超过约 55 字还铺陈细节、用「——」升华或感叹收尾）；\n"
+            "- 在续写前面主动消息里自己编的道具/排练/小故事连续剧；\n"
+            "- 连续和前几条用同一个开头词/口癖（如连着「哼，」「对了」「呀吼」）；\n"
+            "- 「突然想起你…」「你之前说…」+ 反问，或「我刚做完X，你那边在干嘛」两段式；\n"
             "- 上一条主动消息已经提问时，本轮又以问句或问号收尾；\n"
-            "- 催对方喝水、吃饭、睡觉、穿暖。\n"
-            "只输出 JSON：\n"
+            "- 催喝水、吃饭、睡觉、穿暖，或像客服一样寒暄。\n"
+            "只输出一行 JSON：\n"
             '{"pass": true 或 false, "reason": "一句理由", '
-            '"rewrite": "如果不通过，给出一句改写；通过则留空"}\n\n'
-            f"上下文：\n{context_text[:1500]}\n\n"
+            '"rewrite": "如果不通过，给出改写后的短口语消息；通过则留空"}\n\n'
+            f"上下文：\n{context_text[:2000]}\n\n"
             f"待审阅消息：\n{content[:1000]}"
         )
         for idx, provider in enumerate(providers):

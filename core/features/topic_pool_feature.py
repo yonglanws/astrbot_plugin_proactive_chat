@@ -36,7 +36,32 @@ class TopicPoolStage(BaseStage):
 
         session_id = ctx.session_id
         session_config = plugin.config_service.get_session_config(session_id) or {}
-        intent = str((ctx.extra or {}).get("intent") or "")
+        extra = ctx.extra or {}
+        intent = str(extra.get("intent") or "")
+        unanswered_count = int(getattr(ctx, "unanswered_count", 0) or 0)
+        hum = extra.get("humanization") or {}
+        conv_mem = hum.get("conversation_memory") or {} if isinstance(hum, dict) else {}
+        user_open_loops = int(conv_mem.get("user_open_loop_count", 0) or 0)
+
+        from ..domain.texting_style import should_skip_topic_pool
+
+        if should_skip_topic_pool(
+            unanswered_count=unanswered_count,
+            user_open_loop_count=user_open_loops,
+            intent=intent,
+        ):
+            extra["topic_candidates"] = ""
+            extra["topic_candidate_ids"] = []
+            try:
+                if service.recently_blocked(session_id):
+                    humanization = extra.get("humanization")
+                    if not isinstance(humanization, dict):
+                        humanization = {}
+                    humanization["formula_warning"] = FORMULA_WARNING_TEXT
+                    extra["humanization"] = humanization
+            except Exception:
+                pass
+            return StageResult.CONTINUE
 
         try:
             lock = getattr(plugin, "data_lock", None)

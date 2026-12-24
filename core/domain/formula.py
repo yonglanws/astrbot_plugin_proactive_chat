@@ -356,10 +356,96 @@ def repeated_motifs(text: str, recent_texts: Iterable[str]) -> list[str]:
     return []
 
 
+# ---------------------------------------------------------------------------
+# 起手式 / 开头口癖提取 & AI 散文腔检测
+# ---------------------------------------------------------------------------
+_KNOWN_OPENER_RE = re.compile(
+    r"^[\s…~～·]*"
+    r"(?:"
+    r"(报告报告|报个后续|突然想起|突然想到|顺便说|说起来|对了|话说|"
+    r"呀吼|偶吼|呐呐|早安|早上好|午安|中午好|下午好|晚上好|晚安|"
+    r"早啊|早呀|早|嗨|哈喽|嘿嘿|呵呵|哈哈|哇哇|哇|呼啊|"
+    r"哼|唉|呜哇|呜|诶|欸|那个|其实|今天)"
+    r"(?=[\s，,。.!！?？~～…、☆♪🎄：:]|$)"
+    r"|(刚刚|刚才|刚)"
+    r")"
+)
+_GENERIC_OPENER_STOPWORDS = frozenset(
+    {"我", "你", "他", "她", "它", "这", "那", "在", "有", "没", "不", "是", "就", "也", "还"}
+)
+_EM_DASH_PROSE_RE = re.compile(r"——[^，。！？!?\n]{4,}")
+_SUMMARY_MORAL_TAIL_RE = re.compile(
+    r"(运气也太好了吧|倒也算意外之喜|真是意外的惊喜|意外之喜|"
+    r"真是到处藏高手|不虚此行|也算没白费|也算值了|"
+    r"这大概就是.{1,10}吧|生活就是要这样|小确幸|"
+    r"感觉整个世界都|有被治愈到|瞬间就被治愈|心情一下子就好了|"
+    r"像在偷偷.{1,8}(盯|看|笑|陪)|自己都不想缺席)"
+)
+
+
+def extract_opener_prefix(text: str) -> str:
+    """提取消息开头的习惯性起手词/口癖（如「哼」「呀吼」「对了」「刚」）。
+
+    返回空字符串表示无明显固定起手词。
+    """
+    content = _prepare(text)
+    if not content:
+        return ""
+    match = _KNOWN_OPENER_RE.match(content)
+    if match:
+        token = (match.group(1) or match.group(2) or "").strip()
+        if token in {"刚刚", "刚才", "刚"}:
+            return "刚"
+        if token in {"早啊", "早呀", "早安", "早上好"}:
+            return "早"
+        if token in {"哇哇", "哇"}:
+            return "哇"
+        return token
+    # 兜底：若以 2–3 字短语 + 逗号/感叹号开头，且非代词/虚词，提取作起手式参考。
+    lead = re.match(r"^([\u4e00-\u9fff]{2,3})[，,！!~～]", content)
+    if lead:
+        token = lead.group(1)
+        if token[0] not in _GENERIC_OPENER_STOPWORDS and token not in {
+            "如果", "因为", "所以", "但是", "不过", "然后", "而且", "虽然", "刚才", "现在",
+        }:
+            return token
+    return ""
+
+
+def detect_ai_prose_issues(
+    text: str, *, max_casual_chars: int = 95
+) -> list[str]:
+    """检测明显破坏拟人感的「AI 散文/小作文」特征。"""
+    content = _prepare(text)
+    if not content:
+        return []
+    issues: list[str] = []
+    # 1) 滥用破折号做抒情转折/升华（短句如「咻——」「早——」不误伤）
+    if content.count("——") >= 2 or (
+        len(content) > 35 and _EM_DASH_PROSE_RE.search(content)
+    ):
+        issues.append("prose_em_dash")
+    # 2) 典型 AI 结尾总结/升华腔
+    if _SUMMARY_MORAL_TAIL_RE.search(content):
+        issues.append("summary_moral_tail")
+    # 3) 明显过长的单段散文（无换行且超阈值）
+    non_empty_lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if len(non_empty_lines) == 1:
+        single = non_empty_lines[0]
+        if max_casual_chars > 0 and len(single) > max_casual_chars:
+            issues.append("essay_length")
+        # 4) 单气泡多逗号书面长句（经典 AI 多分句小作文）
+        if len(single) > 40 and single.count("，") >= 4:
+            issues.append("prose_dense_clauses")
+    return issues
+
+
 __all__ = [
     "FORMULA_FAMILIES",
     "FORMULA_LABELS",
+    "detect_ai_prose_issues",
     "detect_formula_families",
+    "extract_opener_prefix",
     "formula_families_in_order",
     "is_recall_question",
     "repeated_families",

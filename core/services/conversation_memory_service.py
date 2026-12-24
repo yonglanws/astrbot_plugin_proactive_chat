@@ -314,6 +314,12 @@ class ConversationMemoryService:
         loops.sort(
             key=lambda item: float(item.get("created_at", 0) or 0), reverse=True
         )
+        user_loops = [
+            loop
+            for loop in loops
+            if str(loop.get("source") or "") == "user"
+            or str(loop.get("kind") or "") in {"plan", "event"}
+        ]
         topic_list = list(state.get("recent_topics", []))
         keep_topics = max(0, settings.max_recent_topics)
         recent_topics = topic_list[-keep_topics:] if keep_topics else []
@@ -323,6 +329,7 @@ class ConversationMemoryService:
             "profile_summary": profile_summary(state.get("profile", {})),
             "open_loops": loops[: max(0, settings.max_open_loops)],
             "open_loop_count": len(loops),
+            "user_open_loop_count": len(user_loops),
             "recent_topics": recent_topics,
             "last_updated": state.get("last_updated"),
             "followup_weight": settings.followup_weight,
@@ -356,6 +363,18 @@ class ConversationMemoryService:
             ).get("open_loop_count", 0)
             or 0
         )
+
+    def user_open_loop_count(
+        self,
+        session_id: str,
+        *,
+        session_config: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> int:
+        snap = self.snapshot(
+            session_id, session_config=session_config, now=now
+        )
+        return int(snap.get("user_open_loop_count", snap.get("open_loop_count", 0)) or 0)
 
 
 __all__ = ["CONVERSATION_MEMORY_KEY", "ConversationMemoryService"]

@@ -444,43 +444,51 @@ class ConversationStateService:
         if state_value == ConversationState.OPEN_THREAD.value:
             weights.update(
                 {
-                    Intent.CONTINUE_TOPIC: 4.0,
-                    Intent.CARE: 1.5,
-                    Intent.SHARE_SELF: 1.2,
-                    Intent.ASK: 1.0,
-                    Intent.NEW_TOPIC: 0.5,
+                    Intent.CONTINUE_TOPIC: 3.2,
+                    Intent.SHARE_SELF: 1.6,
+                    Intent.NEW_TOPIC: 1.1,
+                    Intent.CARE: 1.0,
+                    Intent.ASK: 0.7,
                 }
             )
         elif state_value == ConversationState.AWAITING_REPLY.value:
             weights.update(
                 {
-                    Intent.CARE: 1.8,
-                    Intent.CONTINUE_TOPIC: 1.0,
-                    Intent.SHARE_SELF: 0.6,
-                    Intent.ASK: 0.4,
-                    Intent.NEW_TOPIC: 0.6,
+                    Intent.SHARE_SELF: 1.2,
+                    Intent.NEW_TOPIC: 1.0,
+                    Intent.CARE: 0.9,
+                    Intent.CONTINUE_TOPIC: 0.8,
+                    Intent.ASK: 0.3,
                 }
             )
         elif state_value == ConversationState.COOLING.value:
             weights.update(
                 {
-                    Intent.CARE: 2.2,
-                    Intent.NEW_TOPIC: 0.8,
-                    Intent.CONTINUE_TOPIC: 0.6,
-                    Intent.SHARE_SELF: 0.4,
-                    Intent.ASK: 0.3,
+                    Intent.CARE: 1.4,
+                    Intent.NEW_TOPIC: 1.0,
+                    Intent.SHARE_SELF: 0.7,
+                    Intent.CONTINUE_TOPIC: 0.5,
+                    Intent.ASK: 0.25,
                 }
             )
         else:  # idle
             weights.update(
                 {
-                    Intent.NEW_TOPIC: 3.0,
-                    Intent.CARE: 1.5,
-                    Intent.SHARE_SELF: 1.5,
-                    Intent.CONTINUE_TOPIC: 0.6,
-                    Intent.ASK: 0.6,
+                    Intent.NEW_TOPIC: 2.6,
+                    Intent.SHARE_SELF: 1.8,
+                    Intent.CARE: 0.9,
+                    Intent.CONTINUE_TOPIC: 0.5,
+                    Intent.ASK: 0.5,
                 }
             )
+
+        # 避免连续多轮重复同一种意图，让说话切入方式自然轮换。
+        last_intent_value = str(state.get("last_intent") or "")
+        if last_intent_value:
+            for candidate in list(weights.keys()):
+                if candidate.value == last_intent_value:
+                    weights[candidate] *= 0.6
+                    break
 
         # 精力影响：低精力少分享、少提问；高精力更愿意主动分享。
         if persona_energy < 0.35:
@@ -488,10 +496,10 @@ class ConversationStateService:
             weights[Intent.ASK] *= 0.6
             weights[Intent.CARE] *= 0.8
         elif persona_energy > 0.75:
-            weights[Intent.SHARE_SELF] *= 1.5
+            weights[Intent.SHARE_SELF] *= 1.35
             weights[Intent.ASK] *= 1.1
 
-        # 有未闭环话题时，优先自然跟进，而不是重新开一个无关话题。
+        # 有真实待跟进话题时优先自然跟进，不盲目把 CARE 也同时拉爆。
         if open_loop_count > 0:
             followup_weight = 1.5
             memory_service = getattr(
@@ -506,10 +514,10 @@ class ConversationStateService:
                 except Exception:
                     followup_weight = 1.5
             boost = min(
-                3.0, followup_weight + max(0, open_loop_count - 1) * 0.15
+                2.8, followup_weight + max(0, open_loop_count - 1) * 0.12
             )
             weights[Intent.CONTINUE_TOPIC] *= boost
-            weights[Intent.CARE] *= boost
+            weights[Intent.CARE] *= min(1.5, 1.0 + (boost - 1.0) * 0.35)
 
         # 如果最近 1-2 条刚说过晚安/先忙/明天聊，不再强行延续旧话题，改走新话题或轻关心。
         recent_closed = _history_looks_closed(recent_history)
@@ -531,13 +539,13 @@ class ConversationStateService:
             and int(state.get("silent_streak", 0) or 0) < settings.silent_max_streak
         )
         if silent_allowed:
-            silent_weight = 0.5
+            silent_weight = 0.6
             if state_value == ConversationState.AWAITING_REPLY.value:
-                silent_weight += 0.8 + unanswered * 0.9
+                silent_weight += 1.4 + unanswered * 1.1
             elif state_value == ConversationState.COOLING.value:
-                silent_weight += 1.2
+                silent_weight += 1.6
             if persona_energy < 0.35:
-                silent_weight += 0.5
+                silent_weight += 0.6
             weights[Intent.SILENT] = silent_weight
 
         intents = list(weights.keys())
