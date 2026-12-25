@@ -467,6 +467,13 @@ class EventHandlers:
                             now=current_time,
                             session_config=session_config,
                         )
+                    # 用户发来有效回复后清零主动追随计数，避免之后无法自然延续新话题。
+                    if quality not in {ReplyQuality.PERFUNCTORY, ReplyQuality.NEGATIVE}:
+                        from ..domain.continuity import CONTINUITY_STREAK_KEY
+
+                        self.plugin.session_data.setdefault(normalized_session_id, {})[
+                            CONTINUITY_STREAK_KEY
+                        ] = 0
                 except Exception as e:
                     logger.debug(f"[主动消息] 更新人格状态失败喵: {e}")
 

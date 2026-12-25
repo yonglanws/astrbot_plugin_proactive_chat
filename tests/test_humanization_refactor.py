@@ -343,6 +343,167 @@ def test_texting_beat_id_written_back_to_caller_dict(monkeypatch):
     assert hum.get("texting_beat_id"), "texting_beat_id must be written back to caller dict"
 
 
+def test_continuity_modes_follow_echo_bridge_fresh():
+    from astrbot_plugin_proactive_chat.core.domain.continuity import (
+        MODE_ECHO_PROACTIVE,
+        MODE_FOLLOW_CHAT,
+        MODE_FRESH_START,
+        MODE_SOFT_BRIDGE,
+        choose_continuity_mode,
+    )
+
+    now = 1_800_000_000.0
+
+    # 1) 用户刚聊完不久且没说晚安 → 接住刚聊的话题，并跳过随机话题池
+    d_chat = choose_continuity_mode(
+        now=now,
+        last_user_at=now - 1800,
+        last_proactive_at=now - 7200,
+        has_recent_proactive=True,
+        recent_chat_texts=["用户: 今天剪片子卡住了"],
+        unanswered_count=0,
+    )
+    assert d_chat.mode == MODE_FOLLOW_CHAT
+    assert d_chat.skip_topic_pool is True
+    assert d_chat.next_streak == 0
+
+    # 2) 上一条主动消息 3 小时前发过、还没连跟太多次 → 顺着推进一小步
+    d_echo = choose_continuity_mode(
+        now=now,
+        last_user_at=now - 18 * 3600,
+        last_proactive_at=now - 3 * 3600,
+        has_recent_proactive=True,
+        continuity_streak=0,
+        unanswered_count=1,
+    )
+    assert d_echo.mode == MODE_ECHO_PROACTIVE
+    assert d_echo.skip_topic_pool is True
+    assert d_echo.relax_last_motif is True
+    assert d_echo.next_streak == 1
+
+    # 3) 同一主动线已连跟 2 次 → 轻轻过渡，防止变成死循环连续剧
+    d_bridge = choose_continuity_mode(
+        now=now,
+        last_user_at=now - 18 * 3600,
+        last_proactive_at=now - 3 * 3600,
+        has_recent_proactive=True,
+        continuity_streak=2,
+        unanswered_count=2,
+    )
+    assert d_bridge.mode == MODE_SOFT_BRIDGE
+    assert d_bridge.skip_topic_pool is False
+    assert d_bridge.next_streak == 0
+
+    # 4) 沉默超过 24 小时 → 自然翻篇
+    d_fresh = choose_continuity_mode(
+        now=now,
+        last_user_at=now - 48 * 3600,
+        last_proactive_at=now - 36 * 3600,
+        has_recent_proactive=True,
+        continuity_streak=1,
+    )
+    assert d_fresh.mode == MODE_FRESH_START
+    assert d_fresh.next_streak == 0
+
+
+def test_plan_context_reads_platform_context_when_history_empty():
+    from astrbot_plugin_proactive_chat.core.domain.continuity import (
+        extract_recent_chat_excerpt,
+    )
+
+    platform_ctx = (
+        "以下是你们最近在平台上的私聊记录（从旧到新）：\n"
+        "<recent_chat>\n"
+        "用户: 今晚去吃火锅啦\n"
+        "我: 记得少放点辣，别又胃疼\n"
+        "</recent_chat>"
+    )
+    lines = extract_recent_chat_excerpt(history=[], platform_context=platform_ctx, limit=5)
+    assert lines == ["用户: 今晚去吃火锅啦", "我: 记得少放点辣，别又胃疼"]
+
+    ctx = SimpleNamespace(
+        extra={
+            "history": [],
+            "platform_context": platform_ctx,
+            "humanization": {
+                "intent_label": "延续话题",
+                "continuity": {
+                    "mode": "follow_chat",
+                    "prompt_note": "衔接方式（顺着刚聊的内容）：自然接住最近聊天。",
+                },
+            },
+        }
+    )
+    built = build_generation_context(ctx)
+    assert "今晚去吃火锅啦" in built
+    assert "顺着刚聊的内容" in built
+
+
+def test_guard_relaxes_last_motif_in_echo_mode_and_blocks_duochuandian():
+    plugin = _make_guard_plugin()
+    service = GuardService(plugin)
+    service.record_sent_text(UMO, "刚才在调副歌转场叠化，卡了好几遍")
+
+    # 推进同一话题时（echo_proactive），复用紧邻上一条的话题词「转场叠化」不应被误拦
+    followup = "早上那个转场叠化终于顺了，顺手导了预览版"
+    reasons_echo = service.check_text(
+        UMO, followup, settings=service.get_settings(), continuity_mode="echo_proactive"
+    )
+    assert "repeated_motif" not in reasons_echo
+
+    # 但默认模式（fresh_start）仍严拦具体桥段重复
+    reasons_fresh = service.check_text(
+        UMO, followup, settings=service.get_settings(), continuity_mode="fresh_start"
+    )
+    assert "repeated_motif" in reasons_fresh
+
+    # 「多穿点」套话拦截
+    reasons_cliche = service.check_text(
+        UMO, "今天降温了，出门多穿点", settings=service.get_settings()
+    )
+    assert "cliche_expression" in reasons_cliche
+
+
+def test_topic_pool_skipped_for_echo_and_follow_chat():
+    import asyncio
+    from astrbot_plugin_proactive_chat.core.features.topic_pool_feature import (
+        TopicPoolStage,
+    )
+
+    picked_calls = []
+    plugin = SimpleNamespace(
+        config={},
+        session_data={UMO: {"continuity_streak": 0}},
+        config_service=SimpleNamespace(get_session_config=lambda sid: {}),
+        topic_pool_service=SimpleNamespace(
+            pick=lambda *a, **kw: (picked_calls.append(1) or {"block": "<topic_candidates>", "ids": ["a"]}),
+            recently_blocked=lambda sid: False,
+        ),
+        guard_service=None,
+    )
+    import time
+
+    now = time.time()
+    ctx = SimpleNamespace(
+        session_id=UMO,
+        unanswered_count=1,
+        extra={
+            "intent": "share_self",
+            "history": [],
+            "platform_context": "",
+            "humanization": {
+                "recent_proactive_texts": ["刚煮了汤圆结果粘成一坨"],
+                "conversation_state": {"last_user_at": now - 18 * 3600, "last_proactive_at": now - 2 * 3600},
+            },
+        },
+    )
+    stage = TopicPoolStage(SimpleNamespace(plugin=plugin))
+    asyncio.run(stage.handle(ctx))
+    assert ctx.extra["continuity_mode"] == "echo_proactive"
+    assert picked_calls == []
+    assert ctx.extra["topic_candidates"] == ""
+
+
 def test_user_open_loop_count_excludes_bot_questions():
     plugin = SimpleNamespace(config={}, session_data={})
     mem = ConversationMemoryService(plugin)

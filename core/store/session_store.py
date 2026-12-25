@@ -442,6 +442,8 @@ class SessionStore:
             "cooldown_until",
             "last_proactive_texts",
             "last_texting_beats",
+            "continuity_streak",
+            "last_continuity_mode",
             "persona_archetype",
             "last_holiday_mentioned_date",
             "last_reply_quality",

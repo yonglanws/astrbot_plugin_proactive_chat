@@ -11,6 +11,115 @@ from ..pipeline.stage_protocol import BaseStage
 from ..services.guard_service import get_recent_proactive_steering
 
 
+def ensure_continuity_decision(plugin: Any, ctx: Any) -> dict[str, Any] | None:
+    """幂等计算本轮情境化关联策略，并写回 ctx.extra 与 humanization。
+
+    同时供 TopicPoolStage（priority=5）与 PlanStage（priority=10）调用，
+    确保话题池能据此决定是否跳过随机选题卡。
+    """
+    extra = ctx.extra
+    if not isinstance(extra, dict):
+        return None
+    humanization = extra.get("humanization")
+    if not isinstance(humanization, dict):
+        humanization = {}
+        extra["humanization"] = humanization
+    existing = humanization.get("continuity")
+    if isinstance(existing, dict) and existing.get("mode"):
+        extra.setdefault("continuity_mode", existing["mode"])
+        extra.setdefault("continuity_next_streak", existing.get("next_streak", 0))
+        return existing
+
+    try:
+        import time as _time
+        from ..domain.continuity import (
+            CONTINUITY_STREAK_KEY,
+            choose_continuity_mode,
+            extract_recent_chat_excerpt,
+        )
+        from ..domain.texting_style import detect_user_emotion
+
+        steering = get_recent_proactive_steering(plugin, ctx.session_id)
+        for key, value in steering.items():
+            humanization.setdefault(key, value)
+
+        state_snap = humanization.get("conversation_state") or {}
+        rhythm_snap = humanization.get("rhythm") or {}
+        conv_mem_snap = humanization.get("conversation_memory") or {}
+        last_user_at = float(
+            state_snap.get("last_user_at") or rhythm_snap.get("last_user_at") or 0.0
+        )
+        last_proactive_at = float(
+            state_snap.get("last_proactive_at")
+            or rhythm_snap.get("last_proactive_at")
+            or 0.0
+        )
+        recent_chat_lines = extract_recent_chat_excerpt(
+            history=extra.get("history") or (),
+            platform_context=str(extra.get("platform_context") or ""),
+            limit=6,
+        )
+        recent_user_only = [
+            line.split(":", 1)[1].strip()
+            for line in recent_chat_lines
+            if ":" in line and not line.startswith("---")
+        ][-2:]
+        user_emotion = str(
+            humanization.get("user_emotion") or detect_user_emotion(recent_user_only) or ""
+        )
+        if user_emotion:
+            humanization.setdefault("user_emotion", user_emotion)
+        sd_entry = (getattr(plugin, "session_data", None) or {}).get(ctx.session_id, {})
+        streak = (
+            int(sd_entry.get(CONTINUITY_STREAK_KEY, 0) or 0)
+            if isinstance(sd_entry, dict)
+            else 0
+        )
+        topic_pool = getattr(plugin, "topic_pool_service", None)
+        recently_blocked = False
+        if topic_pool is not None and callable(getattr(topic_pool, "recently_blocked", None)):
+            try:
+                recently_blocked = bool(topic_pool.recently_blocked(ctx.session_id))
+            except Exception:
+                recently_blocked = False
+        guard_svc = getattr(plugin, "guard_service", None)
+        if (
+            last_proactive_at <= 0
+            and guard_svc is not None
+            and callable(getattr(guard_svc, "formula_history", None))
+        ):
+            try:
+                fh = guard_svc.formula_history(ctx.session_id)
+                if fh and isinstance(fh[-1][1], (int, float)) and fh[-1][1] > 0:
+                    last_proactive_at = float(fh[-1][1])
+            except Exception:
+                pass
+        decision = choose_continuity_mode(
+            now=_time.time(),
+            last_user_at=last_user_at,
+            last_proactive_at=last_proactive_at,
+            has_recent_proactive=bool(humanization.get("recent_proactive_texts")),
+            recent_chat_texts=recent_chat_lines,
+            user_open_loop_count=int(conv_mem_snap.get("user_open_loop_count", 0) or 0),
+            continuity_streak=streak,
+            unanswered_count=int(getattr(ctx, "unanswered_count", 0) or 0),
+            intent=str(extra.get("intent") or humanization.get("intent") or ""),
+            recently_blocked=recently_blocked,
+            user_emotion=user_emotion,
+        )
+        result = decision.as_dict()
+        humanization["continuity"] = result
+        extra["continuity_mode"] = decision.mode
+        extra["continuity_next_streak"] = decision.next_streak
+        logger.info(
+            f"[主动消息] 关联策略：{decision.label}（{decision.reason}，streak→{decision.next_streak}）喵。"
+        )
+        return result
+    except Exception as e:
+        logger.debug(f"[主动消息] 计算关联策略失败，按默认处理喵: {e}")
+        return None
+
+
 class PlanStage(BaseStage):
     """在写作前生成一轮简短计划。"""
 
@@ -32,6 +141,8 @@ class PlanStage(BaseStage):
         ctx.extra["humanization"] = humanization
 
         session_config = plugin.config_service.get_session_config(ctx.session_id) or {}
+        ensure_continuity_decision(plugin, ctx)
+
         planner = getattr(plugin, "planner_service", None)
         if planner is None:
             return StageResult.CONTINUE
@@ -110,34 +221,39 @@ def build_generation_context(ctx: Any) -> str:
             "问句交替要求：上一条主动消息已经提问或反问过，本轮严禁再以问句或问号收尾。"
         )
 
-    # 真实最近对话放在靠前位置，确保绝不会被后面的候选/记忆块截断。
-    history = extra.get("history") or []
-    recent = []
-    for item in list(history)[-5:]:
-        if isinstance(item, dict):
-            role = item.get("role", "unknown")
-            content = str(item.get("content") or "").strip()
-        else:
-            role = getattr(item, "role", "unknown")
-            content = str(getattr(item, "content", "") or "").strip()
-        content = strip_sticker_tags(content).strip()
-        if content:
-            recent.append(f"{role}: {content[:80]}")
+    # 真实最近对话放在靠前位置，兼容 platform_message_history 与 conversation_history 两种模式，
+    # 确保绝不会被后面的候选/记忆块截断。
+    from ..domain.continuity import extract_recent_chat_excerpt
+
+    continuity = humanization.get("continuity") or {}
+    if isinstance(continuity, dict) and continuity.get("prompt_note"):
+        lines.append(str(continuity["prompt_note"]))
+
+    recent = extract_recent_chat_excerpt(
+        history=extra.get("history") or (),
+        platform_context=str(extra.get("platform_context") or ""),
+        limit=6,
+        max_line_chars=85,
+    )
     if recent:
         lines.append("最近对话：\n" + "\n".join(recent))
 
     recent_proactive = humanization.get("recent_proactive_texts") or []
     if recent_proactive:
         proactive_lines = [
-            f"- {strip_sticker_tags(str(item)).strip()[:60]}"
+            f"- {strip_sticker_tags(str(item)).strip()[:65]}"
             for item in list(recent_proactive)[-3:]
             if strip_sticker_tags(str(item or "")).strip()
         ]
         if proactive_lines:
-            lines.append(
-                "最近已发主动消息（换个新点子，别续写前面的事，也别复用开头词）：\n"
-                + "\n".join(proactive_lines)
-            )
+            mode = str(continuity.get("mode") or "") if isinstance(continuity, dict) else ""
+            if mode == "echo_proactive":
+                header = "最近已发主动消息（可自然推进其中最新一条，别原话复述，也别复用开头词）："
+            elif mode == "soft_bridge":
+                header = "最近已发主动消息（可借氛围/状态轻轻过渡，别硬扯也别复用开头词）："
+            else:
+                header = "最近已发主动消息（避免原样重复和复用开头词）："
+            lines.append(header + "\n" + "\n".join(proactive_lines))
 
     system_prompt = str(extra.get("system_prompt") or "").strip()
     if system_prompt:

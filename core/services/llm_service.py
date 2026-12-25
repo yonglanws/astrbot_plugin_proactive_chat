@@ -26,7 +26,7 @@ DEFAULT_PROACTIVE_PROMPT = (
     "像真人打字，不像写小作文：\n"
     "- 按下面给你的「这一条节奏」去发，一般一两句话、20–45 字左右（需要就用换行分成两条短气泡）。既别憋成没头没尾的半句话，也别写成六七十字的大段散文。\n"
     "- 口感对比：像朋友随手发（「手弹麻了，副歌还是抢拍\n算了明天再练，先去躺会儿」），别像旁白描写（「指腹僵得发木，只能把琴架上让它凉快去」）。\n"
-    "- 直接说一个具体的念头、反应或接住话头就好，不用交代前因背景、不用用「——」升华总结、不用续写前几次自己编过的道具/排练连续剧。\n"
+    "- 前后有呼吸感：按下面「衔接方式」决定要不要接住刚聊的话题或推进上一条主动消息。有前情就自然往前推一小步（结果/新反应/情绪延续），别复述同一件事；没啥好接就直接说眼前的小事，别硬凑「说到这个」。\n"
     "- 保持你的人格和语气，但别连着用同一个开头词。氛围「{{intensity_tier}}」，已未回复 {{unanswered_count}} 次：没回就平常心，别催别委屈。\n"
     "- 红线：别用「突然想起你/你之前说」开场，别写「我刚做完X，你那边在干嘛」，别催喝水/吃饭/睡觉；上一条问过或连着 2 条没回时，不带任何问句或问号。\n\n"
     "直接输出你要发的正文（分两条短气泡就用换行）。"
@@ -159,6 +159,9 @@ class LlmService:
             lines.append(EMOTION_TONE_NOTES[user_emotion])
         if hum.get("holiday_already_mentioned"):
             lines.append("今天已经提过节日了，这条就别再提节日祝福。")
+        continuity = hum.get("continuity") or {}
+        if isinstance(continuity, dict) and continuity.get("prompt_note"):
+            lines.append(str(continuity["prompt_note"]))
         lines.append(f"这一条节奏：{beat.label}——{beat.hint}")
         lines.append(contrast_anchor())
 
@@ -224,10 +227,17 @@ class LlmService:
             ]
             snippets = [item[:60] for item in cleaned_recent if item]
             if snippets:
-                lines.append(
-                    "最近发过（换个完全不同的点子，别续写前面的事）："
-                    + " ｜ ".join(snippets)
-                )
+                continuity = humanization.get("continuity") or {}
+                mode = str(continuity.get("mode") or "") if isinstance(continuity, dict) else ""
+                if mode == "echo_proactive":
+                    prefix_label = "你最近发过（可顺着最新一条往前推进结果/感受，别原地复述）："
+                elif mode == "soft_bridge":
+                    prefix_label = "你最近发过（可借情绪/状态轻轻过渡，别硬扯或原样复述）："
+                elif mode == "follow_chat":
+                    prefix_label = "你最近发过（本轮优先接刚聊的话，别复述这些）："
+                else:
+                    prefix_label = "你最近发过（自然翻篇即可，别复述相同场景或句子）："
+                lines.append(prefix_label + " ｜ ".join(snippets))
             openers = []
             for item in cleaned_recent:
                 prefix = extract_opener_prefix(item)

@@ -44,8 +44,14 @@ class TopicPoolStage(BaseStage):
         user_open_loops = int(conv_mem.get("user_open_loop_count", 0) or 0)
 
         from ..domain.texting_style import should_skip_topic_pool
+        from .plan_feature import ensure_continuity_decision
 
-        if should_skip_topic_pool(
+        continuity = ensure_continuity_decision(plugin, ctx)
+        skip_by_continuity = bool(
+            isinstance(continuity, dict) and continuity.get("skip_topic_pool")
+        )
+
+        if skip_by_continuity or should_skip_topic_pool(
             unanswered_count=unanswered_count,
             user_open_loop_count=user_open_loops,
             intent=intent,

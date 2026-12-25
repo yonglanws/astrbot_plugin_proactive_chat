@@ -59,7 +59,7 @@ _AI_TONE_RE = re.compile(
 )
 _CLICHE_CARE_RE = re.compile(
     r"(多喝[点些]?(?:温|热)?水|喝[点杯口]?温水|记得喝[温热]?水|"
-    r"吃[点顿]?热乎的|记得按时吃饭|注意保暖|别着凉|"
+    r"吃[点顿]?热乎的|记得按时吃饭|注意保暖|别着凉|多穿[点些件]|"
     r"昨天你不是说|前几天你不是说|上次你不是说|之前你不是还?说)",
     re.IGNORECASE,
 )
@@ -291,6 +291,7 @@ class GuardService:
         *,
         settings: GuardSettings | None = None,
         now: float | None = None,
+        continuity_mode: str = "",
     ) -> list[str]:
         """返回命中的问题列表；空列表表示通过。"""
         settings = settings or self.get_settings()
@@ -308,12 +309,18 @@ class GuardService:
                 reasons.append("repeated")
                 break
         if "repeated" not in reasons and recent:
-            matched_motifs = repeated_motifs(content, recent[-6:])
-            if matched_motifs:
-                logger.info(
-                    f"[主动消息] 命中具体桥段重复：{matched_motifs[0]} 喵。"
-                )
-                reasons.append("repeated_motif")
+            # 自然推进上一条主动消息（echo_proactive / follow_chat / soft_bridge）时，
+            # 允许复用紧邻上一条里的单个话题锚词（如「转场」「仙人掌」），避免误杀自然延续；
+            # 但仍然严拦与更早消息的重复桥段。
+            relax_last = continuity_mode in {"echo_proactive", "follow_chat", "soft_bridge"}
+            motif_pool = recent[-6:-1] if (relax_last and len(recent) >= 1) else recent[-6:]
+            if motif_pool:
+                matched_motifs = repeated_motifs(content, motif_pool)
+                if matched_motifs:
+                    logger.info(
+                        f"[主动消息] 命中具体桥段重复：{matched_motifs[0]} 喵。"
+                    )
+                    reasons.append("repeated_motif")
 
         opener = _detect_canned_opener(content)
         if opener is not None:
@@ -454,6 +461,7 @@ class GuardService:
         *,
         session_config: Mapping[str, Any] | None = None,
         conversation: Any = None,
+        continuity_mode: str = "",
     ) -> dict[str, Any]:
         """校验文本，必要时改写一次。返回可直接用于投递的结果。"""
         settings = self.get_settings(session_config)
@@ -468,7 +476,12 @@ class GuardService:
                 "guard": {"enabled": False},
             }
 
-        reasons = self.check_text(session_id, content, settings=settings)
+        reasons = self.check_text(
+            session_id,
+            content,
+            settings=settings,
+            continuity_mode=continuity_mode,
+        )
         if not reasons:
             return {
                 "allowed": True,
@@ -500,7 +513,10 @@ class GuardService:
 
         if rewritten_text and rewritten_text.strip() != content:
             remaining = self.check_text(
-                session_id, rewritten_text, settings=settings
+                session_id,
+                rewritten_text,
+                settings=settings,
+                continuity_mode=continuity_mode,
             )
             if not remaining:
                 logger.info("[主动消息] 自然度改写通过喵。")

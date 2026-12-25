@@ -42,6 +42,8 @@ class RecordStage(BaseStage):
             ),
             llm_original_text=extra.get("llm_response_original_text"),
             texting_beat_id=extra.get("texting_beat_id"),
+            continuity_mode=extra.get("continuity_mode"),
+            continuity_next_streak=extra.get("continuity_next_streak"),
         )
         return StageResult.CONTINUE
 

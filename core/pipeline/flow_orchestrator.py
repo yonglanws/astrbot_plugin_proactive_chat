@@ -358,6 +358,8 @@ class FlowOrchestrator:
         llm_response_dispatched: bool = False,
         llm_original_text: str | None = None,
         texting_beat_id: str | None = None,
+        continuity_mode: str | None = None,
+        continuity_next_streak: int | None = None,
     ) -> None:
         """主动消息任务完成后的收尾工作。
 
@@ -511,6 +513,21 @@ class FlowOrchestrator:
                             beats = []
                         beats.append(str(texting_beat_id))
                         sd_entry[TEXTING_BEATS_KEY] = beats[-MAX_RECENT_BEATS:]
+                    if continuity_mode or continuity_next_streak is not None:
+                        from ..domain.continuity import (
+                            CONTINUITY_STREAK_KEY,
+                            LAST_CONTINUITY_MODE_KEY,
+                        )
+
+                        sd_entry = plugin.session_data.setdefault(
+                            normalized_session_id, {}
+                        )
+                        if continuity_mode:
+                            sd_entry[LAST_CONTINUITY_MODE_KEY] = str(continuity_mode)
+                        if continuity_next_streak is not None:
+                            sd_entry[CONTINUITY_STREAK_KEY] = max(
+                                0, int(continuity_next_streak)
+                            )
                     from ..domain.texting_style import (
                         LAST_HOLIDAY_KEY,
                         detect_holiday_mention,

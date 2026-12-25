@@ -282,7 +282,7 @@ def format_candidates_block(
         return ""
     lines = [
         "<topic_candidates>",
-        "本轮可选的轻量切入角度（挑一个写一两句、20–40 字自然大白话就行，别写成小作文或道具续集）：",
+        "本轮可选的轻量切入角度（挑一个写一两句、20–45 字自然大白话就行，也可以借前面的氛围轻轻过渡过来）：",
     ]
     for angle in candidates:
         lines.append(f"- 【{angle.label}】{angle.hint}")

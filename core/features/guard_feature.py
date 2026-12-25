@@ -61,6 +61,7 @@ class GuardStage(BaseStage):
             text,
             session_config=session_config,
             conversation=extra.get("conversation"),
+            continuity_mode=str(extra.get("continuity_mode") or ""),
         )
         extra["guard"] = result.get("guard", {})
         extra["guard_reasons"] = result.get("reasons", [])
