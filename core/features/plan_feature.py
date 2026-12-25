@@ -36,6 +36,7 @@ def ensure_continuity_decision(plugin: Any, ctx: Any) -> dict[str, Any] | None:
             CONTINUITY_STREAK_KEY,
             choose_continuity_mode,
             extract_recent_chat_excerpt,
+            extract_user_only_texts,
         )
         from ..domain.texting_style import detect_user_emotion
 
@@ -59,11 +60,11 @@ def ensure_continuity_decision(plugin: Any, ctx: Any) -> dict[str, Any] | None:
             platform_context=str(extra.get("platform_context") or ""),
             limit=6,
         )
-        recent_user_only = [
-            line.split(":", 1)[1].strip()
-            for line in recent_chat_lines
-            if ":" in line and not line.startswith("---")
-        ][-2:]
+        recent_user_only = extract_user_only_texts(
+            recent_chat_lines,
+            persona_name=str(humanization.get("persona_name") or ""),
+            limit=2,
+        )
         user_emotion = str(
             humanization.get("user_emotion") or detect_user_emotion(recent_user_only) or ""
         )
@@ -193,8 +194,6 @@ def build_generation_context(ctx: Any) -> str:
 
     重点：优先保留「最近对话」与「最近已发主动消息」，防止总长度截断把真实语境切掉。
     """
-    from ..domain.content_text import strip_sticker_tags
-
     extra = ctx.extra or {}
     humanization = extra.get("humanization") or {}
     lines: list[str] = []
@@ -240,10 +239,19 @@ def build_generation_context(ctx: Any) -> str:
 
     recent_proactive = humanization.get("recent_proactive_texts") or []
     if recent_proactive:
+        import time as _time
+        from ..domain.continuity import format_recent_proactive_context
+        from ...utils.time_utils import format_relative_gap
+
         proactive_lines = [
-            f"- {strip_sticker_tags(str(item)).strip()[:65]}"
-            for item in list(recent_proactive)[-3:]
-            if strip_sticker_tags(str(item or "")).strip()
+            f"- {item}"
+            for item in format_recent_proactive_context(
+                recent_proactive,
+                timestamps=humanization.get("recent_proactive_timestamps") or (),
+                now=_time.time(),
+                format_gap=format_relative_gap,
+                limit=3,
+            )
         ]
         if proactive_lines:
             mode = str(continuity.get("mode") or "") if isinstance(continuity, dict) else ""

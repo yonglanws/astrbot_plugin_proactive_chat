@@ -253,6 +253,32 @@ def extract_recent_chat_excerpt(
     return []
 
 
+def extract_user_only_texts(
+    chat_lines: Sequence[str],
+    *,
+    persona_name: str = "",
+    limit: int = 2,
+) -> list[str]:
+    """从格式化后的聊天行里只提取对方（用户）说的话，避免把 Bot 自己的吐槽误判成对方情绪。"""
+    bot_senders = {"assistant", "bot", "我", "ai", "system"}
+    pname = str(persona_name or "").strip().lower()
+    if pname:
+        bot_senders.add(pname)
+    user_texts: list[str] = []
+    for raw in chat_lines:
+        line = str(raw or "").strip()
+        if not line or line.startswith("---") or line.startswith("<") or ":" not in line:
+            continue
+        sender, _, body = line.partition(":")
+        sender_norm = sender.strip().lower()
+        if sender_norm in bot_senders:
+            continue
+        cleaned = body.strip()
+        if cleaned:
+            user_texts.append(cleaned)
+    return user_texts[-max(1, limit) :]
+
+
 def format_recent_proactive_context(
     texts: Sequence[str],
     *,
@@ -296,5 +322,6 @@ __all__ = [
     "ContinuityDecision",
     "choose_continuity_mode",
     "extract_recent_chat_excerpt",
+    "extract_user_only_texts",
     "format_recent_proactive_context",
 ]

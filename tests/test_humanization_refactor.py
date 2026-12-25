@@ -504,6 +504,111 @@ def test_topic_pool_skipped_for_echo_and_follow_chat():
     assert ctx.extra["topic_candidates"] == ""
 
 
+def test_topic_pool_clears_candidates_and_blocked_flag_on_send():
+    from astrbot_plugin_proactive_chat.core.services.topic_pool_service import (
+        TopicPoolService,
+    )
+
+    plugin = SimpleNamespace(config={}, session_data={})
+    svc = TopicPoolService(plugin)
+    svc.pick(UMO, intent="new_topic")
+    assert svc.get_state(UMO)["last_candidates"]
+    svc.record_blocked(UMO)
+    assert svc.recently_blocked(UMO) is True
+
+    svc.record_sent(UMO, "刚买了瓶汽水")
+    state = svc.get_state(UMO)
+    assert state["last_candidates"] == []
+    assert state["last_blocked_at"] == 0.0
+    assert svc.recently_blocked(UMO) is False
+
+    svc.pick(UMO, intent="new_topic")
+    assert svc.get_state(UMO)["last_candidates"]
+    svc.clear_candidates(UMO)
+    assert svc.get_state(UMO)["last_candidates"] == []
+
+
+def test_extract_user_only_texts_skips_bot_and_persona():
+    from astrbot_plugin_proactive_chat.core.domain.continuity import (
+        extract_user_only_texts,
+    )
+
+    lines = [
+        "小明: 今天好开心",
+        "晓山瑞希: 我好累啊，想睡觉",
+        "我: 好困",
+        "assistant: 难受死了",
+    ]
+    assert extract_user_only_texts(lines, persona_name="晓山瑞希", limit=2) == [
+        "今天好开心"
+    ]
+
+
+def test_recent_proactive_steering_aligns_timestamps_and_rewrite_respects_echo(monkeypatch):
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock
+    from astrbot_plugin_proactive_chat.core.services.guard_service import (
+        get_recent_proactive_steering,
+    )
+    from astrbot_plugin_proactive_chat.core.services.llm_service import LlmService
+
+    now = time.time()
+    captured = {}
+
+    async def fake_invoke(provider, req):
+        captured["prompt"] = req.prompt
+        return SimpleNamespace(completion_text="贴纸贴手机壳上啦，一闪一闪超可爱")
+
+    monkeypatch.setattr(
+        "astrbot_plugin_proactive_chat.core.services.guard_service.invoke_provider",
+        fake_invoke,
+    )
+
+    plugin = SimpleNamespace(
+        config={"private_settings": {"humanization_settings": {"guard_settings": {"rewrite_on_fail": True}}}},
+        timezone=None,
+        session_data={
+            UMO: {
+                "last_proactive_texts": ["买了个发光蝴蝶结贴纸", "老消息"],
+                "proactive_formula_history": [
+                    {"text": "买了个发光蝴蝶结贴纸", "at": now - 10 * 86400},
+                    {"text": "老消息", "at": now - 3600},
+                ],
+            }
+        },
+        llm_service=SimpleNamespace(resolve_chat_provider=AsyncMock(return_value=object())),
+    )
+    steering = get_recent_proactive_steering(plugin, UMO)
+    assert len(steering["recent_proactive_timestamps"]) == 2
+    assert steering["recent_proactive_timestamps"][1] > steering["recent_proactive_timestamps"][0]
+
+    # Build dynamic context includes relative gap tags
+    llm = LlmService(plugin)
+    dyn = llm.build_dynamic_context_text(
+        0,
+        humanization={
+            "recent_proactive_texts": steering["recent_proactive_texts"],
+            "recent_proactive_timestamps": steering["recent_proactive_timestamps"],
+            "continuity": {"mode": "echo_proactive", "prompt_note": "顺着推进"},
+        },
+    )
+    assert "天前]" in dyn
+    assert "小时前]" in dyn
+
+    guard = GuardService(plugin)
+    asyncio.run(
+        guard._rewrite(
+            UMO,
+            "蝴蝶结贴纸——真的太好看了",
+            ["prose_em_dash"],
+            guard.get_settings(),
+            continuity_mode="echo_proactive",
+        )
+    )
+    assert "允许自然推进下面最新一条的话题" in captured["prompt"]
+
+
 def test_user_open_loop_count_excludes_bot_questions():
     plugin = SimpleNamespace(config={}, session_data={})
     mem = ConversationMemoryService(plugin)

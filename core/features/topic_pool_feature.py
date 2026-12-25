@@ -58,6 +58,12 @@ class TopicPoolStage(BaseStage):
         ):
             extra["topic_candidates"] = ""
             extra["topic_candidate_ids"] = []
+            clear_fn = getattr(service, "clear_candidates", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn(session_id)
+                except Exception:
+                    pass
             try:
                 if service.recently_blocked(session_id):
                     humanization = extra.get("humanization")

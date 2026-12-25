@@ -208,11 +208,21 @@ class TopicPoolService:
             used[matched.id] = timestamp
             state["last_picked"] = matched.id
             logger.debug(f"[主动消息] 本轮话题角度记为「{matched.label}」喵。")
+        # 发送成功后清空上一轮候选与拦截标记，避免后续跳过话题池时误记账，
+        # 也避免一次拦截在 12 小时内反复把健康会话强制打回 fresh_start。
+        state["last_candidates"] = []
+        state["last_blocked_at"] = 0.0
         state["used"] = prune_used(
             used, now=timestamp, keep_seconds=USED_KEEP_SECONDS
         )
         state["updated_at"] = timestamp
         return matched.id if matched is not None else ""
+
+    def clear_candidates(self, session_id: str) -> None:
+        """本轮跳过话题池时清空遗留候选，防止发送后误归因到旧候选。"""
+        state = self.get_state(session_id, create=False)
+        if state.get("last_candidates"):
+            state["last_candidates"] = []
 
     def record_blocked(
         self, session_id: str, *, now: float | None = None

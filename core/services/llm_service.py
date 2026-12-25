@@ -219,13 +219,20 @@ class LlmService:
         recent_proactive = humanization.get("recent_proactive_texts") or []
         if recent_proactive:
             from ..domain.content_text import strip_sticker_tags
+            from ..domain.continuity import format_recent_proactive_context
             from ..domain.formula import extract_opener_prefix
 
             cleaned_recent = [
                 strip_sticker_tags(str(item)).strip()
                 for item in list(recent_proactive)[-3:]
             ]
-            snippets = [item[:60] for item in cleaned_recent if item]
+            snippets = format_recent_proactive_context(
+                cleaned_recent,
+                timestamps=humanization.get("recent_proactive_timestamps") or (),
+                now=time.time(),
+                format_gap=format_relative_gap,
+                limit=3,
+            )
             if snippets:
                 continuity = humanization.get("continuity") or {}
                 mode = str(continuity.get("mode") or "") if isinstance(continuity, dict) else ""
@@ -535,11 +542,19 @@ class LlmService:
                 if isinstance(m, dict) and m.get("role") == "user"
             ][-2:]
             if not recent_user_texts and platform_context:
-                recent_user_texts = [
-                    line.split(":", 1)[1].strip()
-                    for line in platform_context.splitlines()
-                    if ":" in line and not line.startswith("---") and not line.startswith("<")
-                ][-2:]
+                from ..domain.continuity import (
+                    extract_recent_chat_excerpt,
+                    extract_user_only_texts,
+                )
+
+                chat_lines = extract_recent_chat_excerpt(
+                    platform_context=platform_context, limit=6
+                )
+                recent_user_texts = extract_user_only_texts(
+                    chat_lines,
+                    persona_name=str(humanization.get("persona_name") or ""),
+                    limit=2,
+                )
             emotion = detect_user_emotion(recent_user_texts)
             if emotion:
                 extra_hum["user_emotion"] = emotion

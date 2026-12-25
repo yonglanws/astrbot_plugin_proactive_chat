@@ -130,9 +130,30 @@ def get_recent_proactive_steering(
         for item in raw[-max(1, limit) :]
         if str(item or "").strip()
     ]
+    # 尽量从 formula_history 对齐最近主动消息的真实时间戳，让模型分清「3 小时前」和「18 天前」。
+    timestamps: list[float] = []
+    if recent_texts:
+        fh_raw: list[Any] = []
+        session_data = getattr(plugin, "session_data", None)
+        if isinstance(session_data, Mapping):
+            payload = session_data.get(session_id, {})
+            if isinstance(payload, Mapping) and isinstance(payload.get(FORMULA_HISTORY_KEY), list):
+                fh_raw = payload[FORMULA_HISTORY_KEY]
+        if fh_raw:
+            tail_fh = [
+                item for item in fh_raw[-max(1, limit) :]
+                if isinstance(item, Mapping)
+            ]
+            # 对齐到 recent_texts 尾部长度（不足时前面补 0.0）。
+            ts_values = [float(item.get("at") or 0.0) for item in tail_fh]
+            if len(ts_values) >= len(recent_texts):
+                timestamps = ts_values[-len(recent_texts) :]
+            else:
+                timestamps = [0.0] * (len(recent_texts) - len(ts_values)) + ts_values
     last_text = recent_texts[-1] if recent_texts else ""
     return {
         "recent_proactive_texts": recent_texts,
+        "recent_proactive_timestamps": timestamps,
         "last_proactive_had_question": bool(last_text and has_question(last_text)),
     }
 
@@ -506,6 +527,7 @@ class GuardService:
                     settings,
                     session_config=session_config,
                     conversation=conversation,
+                    continuity_mode=continuity_mode,
                 )
             except Exception as e:
                 logger.warning(f"[主动消息] 自然度改写失败喵: {e}")
@@ -595,11 +617,17 @@ class GuardService:
         *,
         session_config: Mapping[str, Any] | None = None,
         conversation: Any = None,
+        continuity_mode: str = "",
     ) -> str:
         llm_service = getattr(self.plugin, "llm_service", None)
         if llm_service is None:
             return text
-        provider = await llm_service.resolve_chat_provider(session_id)
+        try:
+            provider = await llm_service.resolve_chat_provider(
+                session_id, session_config
+            )
+        except TypeError:
+            provider = await llm_service.resolve_chat_provider(session_id)
         if provider is None:
             return text
 
@@ -633,6 +661,12 @@ class GuardService:
             if last_had_question
             else "2. 最多只问一个问题，能用陈述句就别硬塞反问；\n"
         )
+        if continuity_mode == "echo_proactive":
+            repeat_rule = "4. 本轮允许自然推进下面最新一条的话题（写出后续结果或新反应），但不要复述原句，也不要用同一个开头词；\n"
+        elif continuity_mode == "soft_bridge":
+            repeat_rule = "4. 可借下面最近消息的情绪/状态轻轻过渡，但不要复述原句、事件细节或开头词；\n"
+        else:
+            repeat_rule = "4. 不要重复下面最近说过的话里的事件、细节或开头词；\n"
         prompt = (
             "请把下面这条要主动发给私聊对象的消息改写得像真人用 QQ/微信随手敲出来的字。\n\n"
             f"需要修正的问题：{reason_text}\n"
@@ -641,7 +675,7 @@ class GuardService:
             "1. 保留原意和角色性格，砍掉多余铺陈、背景和结尾升华，去掉「——」和书面感；\n"
             f"{question_rule}"
             "3. 不要提到“AI”“记忆”“系统”“提示词”；\n"
-            "4. 不要重复下面最近说过的话里的事件、细节或开头词；\n"
+            f"{repeat_rule}"
             "5. 只输出改写后的消息正文。\n\n"
             f"最近说过的话：\n{recent_block}\n\n"
             f"原文：\n{text[: settings.max_message_chars * 2]}"
