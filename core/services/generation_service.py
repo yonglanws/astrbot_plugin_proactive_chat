@@ -132,13 +132,13 @@ class PlannerService(GenerationSettingsMixin):
         prompt = (
             "为这次私聊主动发言做极简规划，只输出一行 JSON：\n"
             '{"angle":"15字内切入点","topic":"同angle","tone":"随手/好笑等",'
-            '"max_chars":38,"skip_question":true,"goal":"简短意图","avoid":"避开项"}\n'
+            '"max_chars":58,"skip_question":true,"goal":"简短意图","avoid":"避开项"}\n'
             "原则：严格看「衔接方式」——如果是「接住刚聊的话题」就优先接着最近对话；"
             "如果是「顺着上一条推进」就把上一条主动消息往前推一小步（结果/感受/小插曲，别原地重复）；"
             "如果是「轻轻过渡」就顺着情绪/时间线柔和转到新事，转不自然就直接聊新的；"
-            "如果是「自然翻篇」才另起炉灶。目标 20–48 字，可分两行；别写起承转合散文；"
-            "上轮已提问则 skip_question=true；avoid 写别重复的开头词或原样复述。\n\n"
-            f"{context_text[:1450]}"
+            "如果是「自然翻篇」才另起炉灶。目标 35–65 字，自然完整别干巴巴；"
+            "上轮已提问则 skip_question=true；avoid 写别重复的开头词或复述。\n\n"
+            f"{context_text[:1420]}"
         )
         for idx, provider in enumerate(providers):
             try:
@@ -162,7 +162,7 @@ class PlannerService(GenerationSettingsMixin):
                 topic = str(data.get("topic") or angle).strip()[:200]
                 raw_max = data.get("max_chars")
                 try:
-                    max_chars = max(10, min(60, int(raw_max))) if raw_max is not None else 0
+                    max_chars = max(20, min(85, int(raw_max))) if raw_max is not None else 0
                 except (TypeError, ValueError):
                     max_chars = 0
                 skip_q = data.get("skip_question")
@@ -265,8 +265,8 @@ class CriticService(GenerationSettingsMixin):
 
         prompt = (
             "请审阅下面这条即将主动发给私聊对象的消息，判断它像不像真人用 QQ/微信随手发的话。\n"
-            "命中任意一条都判不通过，并直接 rewrite 成 20–45 字、口语、去书面感的版本（可换行分两句）：\n"
-            "- 像小作文/日记/散文（超过约 55 字还铺陈细节、用「——」升华或感叹收尾）；\n"
+            "命中任意一条都判不通过，并直接 rewrite 成 35–65 字、自然有角色温度的口语版本：\n"
+            "- 明显像百字小作文/抒情散文（超过约 95 字还铺陈细节、刻意总结升华）；\n"
             "- 与前一条主动消息原地打转、没有新进展/新反应（注意：自然推进结果或轻轻过渡是好的，不要误判）；\n"
             "- 强行生硬地提「说到这个」「突然想起」来硬扯无关旧事；\n"
             "- 连续和前几条用同一个开头词/口癖（如连着「哼，」「对了」「呀吼」）；\n"

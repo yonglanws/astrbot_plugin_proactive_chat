@@ -413,16 +413,16 @@ def extract_opener_prefix(text: str) -> str:
 
 
 def detect_ai_prose_issues(
-    text: str, *, max_casual_chars: int = 95
+    text: str, *, max_casual_chars: int = 115
 ) -> list[str]:
-    """检测明显破坏拟人感的「AI 散文/小作文」特征。"""
+    """检测明显破坏拟人感的「AI 散文/小作文」特征（对正常角色语气与感叹保持宽容）。"""
     content = _prepare(text)
     if not content:
         return []
     issues: list[str] = []
-    # 1) 滥用破折号做抒情转折/升华（短句如「咻——」「早——」不误伤）
+    # 1) 滥用破折号做抒情转折/升华（保留「呜哇——！」「咻——」及正常 1 次语气拉长）
     if content.count("——") >= 2 or (
-        len(content) > 35 and _EM_DASH_PROSE_RE.search(content)
+        len(content) > 65 and _EM_DASH_PROSE_RE.search(content)
     ):
         issues.append("prose_em_dash")
     # 2) 典型 AI 结尾总结/升华腔
@@ -434,8 +434,8 @@ def detect_ai_prose_issues(
         single = non_empty_lines[0]
         if max_casual_chars > 0 and len(single) > max_casual_chars:
             issues.append("essay_length")
-        # 4) 单气泡多逗号书面长句（经典 AI 多分句小作文）
-        if len(single) > 40 and single.count("，") >= 4:
+        # 4) 单气泡超高密度逗号书面长句（不对正常 40–70 字口语误伤）
+        if len(single) > 85 and single.count("，") >= 6:
             issues.append("prose_dense_clauses")
     return issues
 

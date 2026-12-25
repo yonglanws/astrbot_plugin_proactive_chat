@@ -872,7 +872,7 @@
               "max_casual_chars": {
                 "description": "🧾 单段散文预警字数",
                 "type": "int",
-                "default": 95,
+                "default": 115,
                 "hint": "无换行的单段消息超过此字数时按小作文腔拦截或改写；设为 0 关闭。",
                 "slider": {
                   "min": 0,
@@ -907,7 +907,7 @@
               "bubble_length_threshold": {
                 "description": "📏 触发拆分的字数",
                 "type": "int",
-                "default": 38,
+                "default": 65,
                 "hint": "超过该长度必定尝试拆分；含换行的多条短气泡会优先保留自然分条节奏，且短气泡末尾句号会口语化省略。",
                 "slider": {
                   "min": 10,

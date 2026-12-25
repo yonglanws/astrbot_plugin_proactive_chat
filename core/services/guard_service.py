@@ -638,9 +638,9 @@ class GuardService:
             "repeated_motif": "和最近发过的主动消息复用了一样的具体桥段或意象",
             "repetitive_opener": "又用了套路开场白或和前两条一样的开头词",
             "too_long": "太长了，不像日常私聊",
-            "essay_length": "写成了一整段小作文，需要压缩成 20–45 字自然口语（可换行分两句）",
-            "prose_em_dash": "用了书面的「——」转折/抒情结构",
-            "prose_dense_clauses": "一句话塞了太多分句，像书面小作文，需要拆短或砍掉铺垫",
+            "essay_length": "写成了一大段小作文，需要精简成 35–65 字自然有温度的聊天口语",
+            "prose_em_dash": "破折号用得偏多/书面，改成更自然的口语断句",
+            "prose_dense_clauses": "一句话塞了太多分句，稍微理顺或拆成两句更自然",
             "question_while_unanswered": "连着多条没回复还在提问，改成纯陈述的轻量冒泡",
             "summary_moral_tail": "结尾有刻意的升华/总结感慨味",
             "too_many_questions": "连续提问太多，像在查户口",
@@ -670,7 +670,7 @@ class GuardService:
         prompt = (
             "请把下面这条要主动发给私聊对象的消息改写得像真人用 QQ/微信随手敲出来的字。\n\n"
             f"需要修正的问题：{reason_text}\n"
-            f"目标长度：20–45 字（硬上限 {settings.max_message_chars} 字），可换行分成两条短气泡，自然说清楚别憋成半句。\n"
+            f"目标长度：35–65 字（硬上限 {settings.max_message_chars} 字），像平时正常私聊那样自然完整，别砍成干巴巴半句。\n"
             "要求：\n"
             "1. 保留原意和角色性格，砍掉多余铺陈、背景和结尾升华，去掉「——」和书面感；\n"
             f"{question_rule}"

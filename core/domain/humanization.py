@@ -176,7 +176,7 @@ class GuardSettings:
     shape_similarity: float = 0.85
     shape_recent_count: int = 4
     block_ai_prose: bool = True
-    max_casual_chars: int = 95
+    max_casual_chars: int = 115
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> GuardSettings:
@@ -218,7 +218,7 @@ class GuardSettings:
             ),
             block_ai_prose=_as_bool(raw.get("block_ai_prose"), True),
             max_casual_chars=_as_int(
-                raw.get("max_casual_chars"), 95, 0, 500
+                raw.get("max_casual_chars"), 115, 0, 500
             ),
         )
 
@@ -287,7 +287,7 @@ class DeliveryPlanSettings:
 
     enabled: bool = True
     max_bubbles: int = 3
-    bubble_length_threshold: int = 38
+    bubble_length_threshold: int = 65
     first_delay_min_seconds: float = 1.0
     first_delay_max_seconds: float = 4.0
     inter_bubble_min_seconds: float = 1.0
@@ -302,7 +302,7 @@ class DeliveryPlanSettings:
             enabled=_as_bool(raw.get("enable"), True),
             max_bubbles=_as_int(raw.get("max_bubbles"), 3, 1, 6),
             bubble_length_threshold=_as_int(
-                raw.get("bubble_length_threshold"), 38, 10, 500
+                raw.get("bubble_length_threshold"), 65, 10, 500
             ),
             first_delay_min_seconds=_as_float(
                 raw.get("first_delay_min_seconds"), 1.0, 0.0, 30.0

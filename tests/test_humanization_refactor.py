@@ -103,11 +103,11 @@ def test_guard_ai_prose_respects_safety_valve():
         "窗台那盆薄荷晒了太阳满桌都是香味——"
         "平安夜收到这种小惊喜，运气也太好了吧♪"
     )
-    assert "prose_em_dash" in service.check_text(UMO, bad, settings=service.get_settings())
+    assert "summary_moral_tail" in service.check_text(UMO, bad, settings=service.get_settings())
     service.record_formula_block(UMO)
     service.record_formula_block(UMO)
     # 达到连续拦截安全阀上限后放行，避免会话彻底静默
-    assert "prose_em_dash" not in service.check_text(UMO, bad, settings=service.get_settings())
+    assert "summary_moral_tail" not in service.check_text(UMO, bad, settings=service.get_settings())
 
 
 def test_plan_context_keeps_recent_chat_first_even_with_huge_inputs():
@@ -157,8 +157,8 @@ def test_llm_dynamic_context_includes_opener_hint_and_strips_stickers():
     assert "「哼」" in text
     assert "「呀吼」" in text
     assert "这一条节奏：" in text
-    assert "口感对比：" in text
-    assert "像真人打字，不像写小作文" in DEFAULT_PROACTIVE_PROMPT
+    assert "35–65 字" in text
+    assert "35–65 字" in DEFAULT_PROACTIVE_PROMPT
 
 
 def test_texting_beat_scales_shorter_with_unanswered_and_avoids_repeat():
@@ -169,7 +169,7 @@ def test_texting_beat_scales_shorter_with_unanswered_and_avoids_repeat():
     )
 
     assert "不提问" in format_unanswered_calibration(2)
-    assert "20 字左右" in format_unanswered_calibration(3)
+    assert "20–35 字" in format_unanswered_calibration(3)
     assert should_skip_topic_pool(unanswered_count=2) is True
     assert should_skip_topic_pool(unanswered_count=0, user_open_loop_count=1, intent="continue_topic") is True
     assert should_skip_topic_pool(unanswered_count=0, user_open_loop_count=0, intent="new_topic") is False
@@ -183,7 +183,14 @@ def test_texting_beat_scales_shorter_with_unanswered_and_avoids_repeat():
 
 
 def test_dense_prose_commas_and_question_while_unanswered():
-    dense = "今天排练结束，顺便去买了杯咖啡，结果店员给我多加了一份奶泡，喝起来居然有点腻，早知道点美式了"
+    # 正常 45–60 字口语多逗号不应误伤（对齐真实被动回复）
+    normal_passive = "还是桃香这张，笑着笑着突然瞪眼吐舌，可爱得不行。看你这么乐，松饼好好吃，下午放心补觉吧。"
+    assert "prose_dense_clauses" not in detect_ai_prose_issues(normal_passive)
+    # 真正超长密逗号书面句才拦（>85字且>=6个逗号）
+    dense = (
+        "今天排练结束之后，顺便去街角那家老咖啡店买了杯热拿铁，结果店员不小心给我多加了一大份厚奶泡，"
+        "喝起来居然特别腻人，走回家的路上又吹了好大一阵冷风，整个人感觉更困更累了，早知道直接点杯冰美式清醒一下了"
+    )
     assert "prose_dense_clauses" in detect_ai_prose_issues(dense)
     # 换行短气泡不能误伤
     assert "prose_dense_clauses" not in detect_ai_prose_issues("买了杯咖啡\n奶泡加多了有点腻")

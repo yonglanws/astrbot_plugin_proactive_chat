@@ -497,6 +497,9 @@ class ContextService:
             )
             if not text:
                 continue
+            # 平台流水里 TTS 语音回复常被存成孤立的「[语音消息]」占位符，跳过以免稀释真实语境。
+            if is_bot and text in {"[语音消息]", "[语音]"}:
+                continue
 
             sender_name = self.sanitize_platform_context_text(
                 self.get_platform_record_field(record, "sender_name", None)

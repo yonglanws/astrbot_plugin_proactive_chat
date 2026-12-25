@@ -202,47 +202,47 @@ class TextingBeat:
 TEXTING_BEATS: tuple[TextingBeat, ...] = (
     TextingBeat(
         id="ultra_short",
-        label="轻短一句",
-        hint="10–18 字轻松说一句完整的话，自然点，别写成没头没尾的暗号。",
-        max_chars=24,
+        label="简短轻冒泡",
+        hint="20–34 字轻松自然说一句完整的话，像平时发消息一样有温度，别憋成没头没尾的暗号。",
+        max_chars=38,
         allow_question=False,
     ),
     TextingBeat(
         id="double_text",
-        label="两条自然短气泡",
-        hint="用换行分成两条消息：第一行 4–14 字起头或抛出反应，第二行 12–28 字补一个具体小细节或想法，像真人连发两条。",
-        max_chars=52,
+        label="自然分两条发",
+        hint="38–62 字，可以自然用换行分成两段短话（不强求），语气跟平时聊天一样松弛自然。",
+        max_chars=68,
         allow_question=False,
         prefer_split=True,
     ),
     TextingBeat(
         id="casual_drop",
-        label="轻松一两句",
-        hint="18–36 字大白话，一两句自然说清楚一件事或小念头，口语化、有生活气，说完就停。",
-        max_chars=44,
+        label="像平时一样自然说",
+        hint="36–58 字，像你平时正常聊天那样自然说 1–3 句，完整、有性格、有生活气，说完就停。",
+        max_chars=66,
         allow_question=False,
     ),
     TextingBeat(
         id="tiny_reaction",
-        label="吐槽加一句细节",
-        hint="16–32 字先说你的反应或吐槽，再顺手带一句为什么，让人一眼看懂你在说啥，别铺垫一大段。",
-        max_chars=38,
+        label="随口吐槽或分享",
+        hint="28–48 字，自然说件小事或反应，带上一点自己的语气和态度，像跟熟人随手发消息。",
+        max_chars=56,
         allow_question=False,
     ),
     TextingBeat(
         id="light_ping",
-        label="轻松聊带一小问",
-        hint="16–32 字先随口说点自己的小事或想法，再轻飘飘问一个容易回的问题，别查户口。",
-        max_chars=38,
+        label="自然聊带一句小问",
+        hint="32–54 字，先正常说两句自己的事或接话头，再自然带一个轻松好回的小问题，别查户口。",
+        max_chars=60,
         allow_question=True,
     ),
     TextingBeat(
         id="chatty_share",
-        label="多聊两三句",
-        hint="28–52 字像跟熟人分享件好玩的事，自然用换行分成 2 条短气泡，有画面但保持口语，别写书面散文或总结升华。",
-        max_chars=60,
+        label="展开多聊两三句",
+        hint="48–76 字，像平时聊开心时那样展开说两三句，有画面、有角色味道，保持口语别写成书面散文。",
+        max_chars=82,
         allow_question=False,
-        prefer_split=True,
+        prefer_split=False,
     ),
 )
 
@@ -257,12 +257,12 @@ def format_unanswered_calibration(unanswered_count: int) -> str:
     """按连续未回复次数给出符合真人社交直觉的分寸提示。"""
     count = max(0, int(unanswered_count or 0))
     if count <= 0:
-        return "之前聊完没有欠回复，像平时一样自然说一两句就行。"
+        return "之前聊完没有欠回复，按你平时正常聊天的语气和篇幅自然发就行。"
     if count == 1:
-        return "上一条对方还没回（可能正忙或没看手机），这轮轻松自然一点，换件好玩的事，别追问也别委屈。"
+        return "上一条对方还没回（可能正忙或没看手机），保持平常心轻松发两句，别追问也别委屈。"
     if count == 2:
-        return "连着 2 条没收到回复了，像顺手留个轻松小纸条：简短一两句、零压力、不提问，也别提没回的事。"
-    return f"已经连着 {count} 条没回复了，只发一条轻巧不打扰的冒泡（20 字左右、不提问、绝不催或表达失落）。"
+        return "连着 2 条没收到回复了，像顺手留句轻松的话：自然简洁（25–42 字）、零压力、不提问，也别提没回的事。"
+    return f"已经连着 {count} 条没回复了，发一条轻巧不打扰的短消息（20–35 字、不提问、绝不催或表达失落）。"
 
 
 def choose_texting_beat(
@@ -284,41 +284,41 @@ def choose_texting_beat(
     question_allowed = (not last_had_question) and count < 2
 
     weights: dict[str, float] = {
-        "ultra_short": 0.45,
-        "double_text": 2.6,
-        "casual_drop": 2.4,
-        "tiny_reaction": 1.6,
-        "light_ping": 1.2 if question_allowed else 0.0,
-        "chatty_share": 1.8 if count == 0 else (0.9 if count == 1 else 0.0),
+        "ultra_short": 0.3,
+        "double_text": 1.4,
+        "casual_drop": 3.2,
+        "tiny_reaction": 1.5,
+        "light_ping": 1.5 if question_allowed else 0.0,
+        "chatty_share": 2.4 if count == 0 else (1.1 if count == 1 else 0.0),
     }
 
-    # 未回复越多，越轻越短，不给对方压迫感，但仍保持自然完整。
+    # 未回复越多，越轻一点、少一点压力，但仍保持像平时一样的完整自然感。
     if count == 1:
         weights["ultra_short"] *= 1.3
         weights["casual_drop"] *= 1.15
-        weights["chatty_share"] *= 0.65
+        weights["chatty_share"] *= 0.7
     elif count >= 2:
-        weights["ultra_short"] *= 1.8
-        weights["tiny_reaction"] *= 1.2
-        weights["casual_drop"] *= 1.1
-        weights["double_text"] *= 0.85
+        weights["ultra_short"] *= 2.0
+        weights["tiny_reaction"] *= 1.25
+        weights["casual_drop"] *= 1.0
+        weights["double_text"] *= 0.7
         weights["chatty_share"] = 0.0
         weights["light_ping"] = 0.0
 
-    # 对方平时消息很短时，温和调短一点，但不要压成 8 字暗号。
+    # 对方平时消息很短时，温和调短一点，但不要压成半句话。
     if isinstance(user_avg_length, (int, float)) and user_avg_length > 0:
         if user_avg_length <= 10:
             weights["ultra_short"] *= 1.35
-            weights["double_text"] *= 1.15
-            weights["chatty_share"] *= 0.65
+            weights["casual_drop"] *= 1.1
+            weights["chatty_share"] *= 0.7
         elif user_avg_length >= 30 and count == 0:
-            weights["chatty_share"] *= 1.5
+            weights["chatty_share"] *= 1.4
 
     # 低精力时自然话少一些，但仍保持可接话。
     if energy_val < 0.35:
         weights["ultra_short"] *= 1.4
         weights["double_text"] *= 0.85
-        weights["chatty_share"] *= 0.4
+        weights["chatty_share"] *= 0.45
 
     # 对方情绪低落/疲惫/压力大时，收掉搞笑吐槽与长段闲聊。
     if user_emotion in {"low", "tired", "stressed"}:
@@ -361,8 +361,8 @@ def choose_texting_beat(
 
 
 def contrast_anchor() -> str:
-    """一行极简对比：把 LLM 从“舞台旁白写手”拉回“手机打字朋友”，同时给出自然两句的长度锚点。"""
-    return "口感对比：像朋友随手发（「手弹麻了，副歌还是抢拍\n算了明天再练，先去躺会儿」），别像旁白写小说（「指腹僵得发木，只能把琴架上让它凉快去」）。"
+    """对齐真实被动回复的自然口语长度与完整感。"""
+    return "保持你平时正常私聊的说话方式和篇幅（一段自然完整的话通常 35–65 字左右），有角色自己的口吻和温度，不要刻意砍成干巴巴的一句。"
 
 
 def format_situation_note(
