@@ -47,6 +47,10 @@ class DeliveryPlanStage(BaseStage):
                 getattr(llm_response, "completion_text", "") or ""
             )
             try:
+                if ctx.event is not None and callable(
+                    getattr(ctx.event, "set_extra", None)
+                ):
+                    ctx.event.set_extra("_proactive_dispatch", True)
                 stopped = await plugin.llm_service.dispatch_llm_response_hooks(
                     ctx.event, llm_response
                 )
